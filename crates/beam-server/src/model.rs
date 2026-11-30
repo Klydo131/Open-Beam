@@ -225,8 +225,10 @@ impl Object {
 /// Words that start a name for a state or role of a thing rather than a
 /// kind of thing ("ActiveCustomer"): OntoClean's anti-rigidity, used only
 /// as a hint, since a state belongs in a rule or a filter.
-const STATE_WORDS: [&str; 12] = [
-    "Active", "Inactive", "Current", "Former", "New", "Old", "Pending", "Open", "Closed", "Lost", "Top", "Vip",
+// "Current" and "Top" are left out: CurrentAccount and TopLevelCategory
+// are ordinary business names.
+const STATE_WORDS: [&str; 10] = [
+    "Active", "Inactive", "Former", "New", "Old", "Pending", "Open", "Closed", "Lost", "Vip",
 ];
 
 /// The same words, however spaced: "order_id", "Order id" and "OrderId" match.
@@ -297,7 +299,7 @@ impl Model {
             });
             if let Some(word) = state {
                 out.push(format!(
-                    "Object {} sounds like a state ({word}), not a kind of thing: a rule or a filter on the underlying object may fit better.",
+                    "Object {} may be a state ({word}) rather than a kind of thing: if so, a rule or a filter on the underlying object fits better.",
                     o.name
                 ));
             }
@@ -1234,7 +1236,7 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("Metric customers has no description"), "{said}");
-        assert!(said.contains("Object VipCustomer sounds like a state (Vip)"), "{said}");
+        assert!(said.contains("Object VipCustomer may be a state (Vip)"), "{said}");
         assert!(!said.contains("VipCustomer has no description"));
         // Words that merely begin like one are not flagged.
         assert!(!same_words("Opening", "Open"));
