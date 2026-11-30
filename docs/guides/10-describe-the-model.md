@@ -154,6 +154,16 @@ whenever datasets change:
 - **All N point to one**, or how many rows of a link point to nothing:
   an order naming a customer who is not in the customers dataset.
 
+## Suggestions
+
+The Model page, and every preview of a change, also lists **suggestions**:
+an object, link, metric or rule with no description, or one whose
+description only repeats its name, and object names that read as a state
+of something ("ActiveCustomer") rather than a kind of thing, which usually
+fits better as a rule or a filter. Suggestions never stop a change.
+Descriptions matter because they are what people and AI assistants read
+to tell things apart.
+
 ## Change it on a page
 
 Administrators see **Edit the model** on the Model page when the server

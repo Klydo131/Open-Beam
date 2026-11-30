@@ -222,7 +222,89 @@ impl Object {
     }
 }
 
+/// Words that start a name for a state or role of a thing rather than a
+/// kind of thing ("ActiveCustomer"): OntoClean's anti-rigidity, used only
+/// as a hint, since a state belongs in a rule or a filter.
+const STATE_WORDS: [&str; 12] = [
+    "Active", "Inactive", "Current", "Former", "New", "Old", "Pending", "Open", "Closed", "Lost", "Top", "Vip",
+];
+
+/// The same words, however spaced: "order_id", "Order id" and "OrderId" match.
+fn same_words(a: &str, b: &str) -> bool {
+    let squash = |t: &str| {
+        t.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    squash(a) == squash(b)
+}
+
 impl Model {
+    /// Things worth improving that do not stop the model working: missing
+    /// or empty descriptions, and names that read as a state. In the style
+    /// of the OOPS! pitfall catalogue: warnings, never refusals.
+    pub fn suggestions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut look = |kind: &str, name: &str, label: &str, description: Option<&str>, what: &str| match description {
+            None => out.push(format!("{kind} {name} has no description: {what}")),
+            Some(text) if same_words(text, name) || same_words(text, label) => {
+                out.push(format!("{kind} {name}'s description only repeats its name: {what}"))
+            }
+            Some(_) => {}
+        };
+        for o in &self.objects {
+            look(
+                "Object",
+                &o.name,
+                o.label(),
+                o.description.as_deref(),
+                "say what one row is.",
+            );
+        }
+        for l in &self.links {
+            look(
+                "Link",
+                &l.name,
+                &l.name,
+                l.description.as_deref(),
+                "say what the link means in plain words.",
+            );
+        }
+        for m in &self.metrics {
+            look(
+                "Metric",
+                &m.name,
+                m.label(),
+                m.description.as_deref(),
+                "say what it measures and when to use it.",
+            );
+        }
+        for r in &self.rules {
+            look(
+                "Rule",
+                &r.name,
+                &r.name,
+                r.description.as_deref(),
+                "say why the rule matters.",
+            );
+        }
+        for o in &self.objects {
+            let state = STATE_WORDS.iter().find(|w| {
+                o.name.len() > w.len()
+                    && o.name.get(..w.len()).is_some_and(|start| start.eq_ignore_ascii_case(w))
+                    && o.name[w.len()..].starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+            });
+            if let Some(word) = state {
+                out.push(format!(
+                    "Object {} sounds like a state ({word}), not a kind of thing: a rule or a filter on the underlying object may fit better.",
+                    o.name
+                ));
+            }
+        }
+        out
+    }
+
     pub fn object(&self, name: &str) -> Option<&Object> {
         self.objects.iter().find(|o| o.name == name)
     }
@@ -865,8 +947,16 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         }
     };
     let can_edit = state.model_path.is_some() && signed.session.account.role == beam_accounts::Role::Admin;
+    let suggestions = state.model().map(|m| m.suggestions()).unwrap_or_default();
     let body = html! {
         (body)
+        @if !suggestions.is_empty() {
+            section.panel {
+                h2 { "Suggestions" }
+                p.hint { "None of these stops the model working. Descriptions are what people and AI assistants read to tell things apart." }
+                ul { @for s in &suggestions { li { (s) } } }
+            }
+        }
         @if can_edit {
             (crate::learn::spot("model", "select Edit the model, change it, then preview before applying."))
             p { a.button.quiet href="/model/edit" { "Edit the model" } }
@@ -1107,5 +1197,47 @@ mod tests {
         assert!(text(link_status(Some([1.0, 0.0]))).contains("It points to one"));
         assert!(text(link_status(Some([5.0, 1.0]))).contains("1 points to nothing"));
         assert!(text(link_status(Some([5.0, 2.0]))).contains("2 point to nothing"));
+    }
+
+    #[test]
+    fn suggestions_flag_missing_or_empty_descriptions_and_state_names() {
+        let sets = [
+            set(
+                "customers",
+                &[("customer_id", EdmType::Int64), ("name", EdmType::String)],
+            ),
+            set("vip", &[("customer_id", EdmType::Int64)]),
+        ];
+        let model = parse(
+            r#"
+            [[object]]
+            name = "Customer"
+            dataset = "customers"
+            key = "customer_id"
+            description = "customer"
+            [[object]]
+            name = "VipCustomer"
+            dataset = "vip"
+            key = "customer_id"
+            description = "A customer on the top tier."
+            [[metric]]
+            name = "customers"
+            object = "Customer"
+            aggregate = "count"
+            "#,
+            &sets,
+        )
+        .unwrap();
+        let said = model.suggestions().join("\n");
+        assert!(
+            said.contains("Object Customer's description only repeats its name"),
+            "{said}"
+        );
+        assert!(said.contains("Metric customers has no description"), "{said}");
+        assert!(said.contains("Object VipCustomer sounds like a state (Vip)"), "{said}");
+        assert!(!said.contains("VipCustomer has no description"));
+        // Words that merely begin like one are not flagged.
+        assert!(!same_words("Opening", "Open"));
+        assert!(same_words("order_id", "Order Id"));
     }
 }

@@ -4901,3 +4901,26 @@ async fn a_slide_shows_no_more_groups_than_the_chart_view() {
     let empty = get(&site, "/datasets/sales/present", Some(&ada)).await.body;
     assert!(empty.contains("No verified questions yet") && empty.contains("1 / 1"));
 }
+
+#[tokio::test]
+async fn the_model_page_and_preview_suggest_improvements_without_refusing() {
+    // SALE_AND_ITEM has no descriptions.
+    let site = editable_site(SALE_AND_ITEM);
+    let (ada, csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let page = get(&site, "/model", Some(&ada)).await.body;
+    assert!(
+        page.contains("Suggestions") && page.contains("Object Sale has no description"),
+        "{page}"
+    );
+    let described = SALE_AND_ITEM
+        .replace(
+            "key = \"order_id\"",
+            "key = \"order_id\"\ndescription = \"One sale to one customer.\"",
+        )
+        .replace("key = \"id\"", "key = \"id\"\ndescription = \"One thing we sell.\"");
+    let (shown, _) = preview(&site, &ada, &csrf, &described).await;
+    assert!(shown.body.contains("/model/apply"), "suggestions never block a change");
+    assert!(!shown.body.contains("has no description"), "{}", shown.body);
+    let (shown, _) = preview(&site, &ada, &csrf, SALE_AND_ITEM).await;
+    assert!(shown.body.contains("Object Item has no description") && shown.body.contains("/model/apply"));
+}

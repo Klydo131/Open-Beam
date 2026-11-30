@@ -446,6 +446,14 @@ fn plan_page(signed: &crate::auth::Signed, text: &str, plan: &Plan, error: Optio
                         }
                     }
                 }
+                @if let Some(model) = &plan.model {
+                    @let suggestions = model.suggestions();
+                    @if !suggestions.is_empty() {
+                        h3 { "Suggestions" }
+                        p.hint { "Worth improving, but they do not stop the change." }
+                        ul { @for s in &suggestions { li { (s) } } }
+                    }
+                }
                 form method="post" action="/model/apply" {
                     input type="hidden" name="csrf" value=(csrf);
                     input type="hidden" name="digest" value=(digest);
