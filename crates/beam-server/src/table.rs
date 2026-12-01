@@ -459,6 +459,7 @@ pub async fn dataset(
         }
         (dataset_tabs(set, Tab::Table, &carried, can_manage(&signed, &entry)))
         @for note in &repeats { p.notice role="status" { (note) } }
+        (crate::model::card(&state, &set.name))
         (crate::learn::spot("filter", "choose a column, a condition and a value, then Apply."))
         form.filter method="get" action={ "/datasets/" (set.name) } {
             @if let Some(column) = view.sort {

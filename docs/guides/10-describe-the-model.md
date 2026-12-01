@@ -50,13 +50,14 @@ everywhere a dataset does: the table and chart, the profile, Excel and
 Power BI, the API, AI assistants and watches. Everyone who can see the
 two datasets can see it.
 
-- Every order appears once, in its own order. If a customer key repeats
-  (the Model page shows it), one of those rows is used, the same one
-  every time. An order whose customer is missing keeps empty values.
+- Every order appears once, in its own order. If a customer key repeats,
+  the first of its rows in the data is used, the same one every time,
+  and the joined dataset's page, and AI assistants reading its rows,
+  say how many rows repeat a key. An order whose customer is missing
+  keeps empty values.
 - When both datasets are kept as fast copies, so is the join, so it
   reads as quickly as either of them. It is made again when either file
   changes and the server restarts.
-- If a customer key repeats, the first of its rows in the data is used.
 - A looked-up column that would have the same name as one of the
   dataset's own (an order that already has `customer_name`) is refused,
   rather than renamed where nobody would notice.
@@ -154,13 +155,33 @@ whenever datasets change:
 - **All N point to one**, or how many rows of a link point to nothing:
   an order naming a customer who is not in the customers dataset.
 
+Each link is read both ways: "Each Order names one Customer in
+customer_id" and "One Customer can be named by any number of Order rows,
+or by none", since how many, each way, is what people most often misread.
+Under each object, **Example rows** shows a few real rows, and under each
+rule that some rows break, **First breaking rows** shows which, so a
+definition can be matched to the data. These come only from datasets in
+`beam.toml`, which every account can already read.
+
+## Where people see it
+
+The model is not only for the Model page. Every table and chart page of a
+dataset the model describes opens with one line, such as "Each row is one
+Customer, told apart by customer_id", and a fold with the other names,
+links, metrics and rules that concern it. The Learn page has a section,
+**Understand the model**, for everyone, whose lessons open the Model page
+at the part they explain.
+
 ## Suggestions
 
 The Model page, and every preview of a change, also lists **suggestions**:
 an object, link, metric or rule with no description, or one whose
 description only repeats its name, and object names that read as a state
 of something ("ActiveCustomer") rather than a kind of thing, which usually
-fits better as a rule or a filter. Suggestions never stop a change.
+fits better as a rule or a filter, and text that reads like an order to an
+AI assistant ("ignore previous instructions"): assistants are told model
+text is data, but a description should say what the data is. Suggestions
+never stop a change.
 Descriptions matter because they are what people and AI assistants read
 to tell things apart.
 

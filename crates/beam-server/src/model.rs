@@ -729,6 +729,39 @@ pub struct Checks {
     pub metrics: Vec<Option<[f64; 1]>>,
     /// `(rows, breaking)` per rule, in order.
     pub rules: Vec<Option<[f64; 2]>>,
+    /// A few real rows per object, in order: column names, then rows.
+    pub examples: Vec<Option<Examples>>,
+    /// The first rows breaking each rule, as `(key, value)`; empty when
+    /// none breaks it.
+    pub breakers: Vec<Option<Vec<Vec<Value>>>>,
+}
+
+/// Column names, then a few rows.
+pub type Examples = (Vec<String>, Vec<Vec<Value>>);
+
+/// How many example rows, and breaking rows, the Model page shows.
+const EXAMPLES: u32 = 3;
+
+/// The key and the first few other columns: enough to recognise a row.
+async fn examples(state: &Arc<AppState>, set: &EntitySet, key: &str) -> Option<Examples> {
+    let mut columns = vec![key.to_string()];
+    columns.extend(
+        set.properties
+            .iter()
+            .filter(|p| p.name != key && p.name != beam_engine::ROW_KEY)
+            .take(3)
+            .map(|p| p.name.clone()),
+    );
+    let options = vec![
+        ("$select".to_string(), columns.join(",")),
+        ("$orderby".to_string(), key.to_string()),
+        ("$top".to_string(), EXAMPLES.to_string()),
+    ];
+    let plan = beam_odata::plan(set, &options, u64::from(EXAMPLES)).ok()?;
+    let width = plan.columns.len();
+    let mut rows = feed::run(state, plan.rows_sql, &plan.rows_params, width).await.ok()?;
+    rows.truncate(EXAMPLES as usize);
+    Some((plan.columns.into_iter().map(|p| p.name).collect(), rows))
 }
 
 async fn figures<const N: usize>(state: &Arc<AppState>, planned: Option<beam_odata::Summary>) -> Option<[f64; N]> {
@@ -767,6 +800,11 @@ pub async fn checks(state: &Arc<AppState>, model: &Model) -> Arc<Checks> {
     for object in &model.objects {
         let planned = set(&object.dataset).and_then(|s| beam_odata::plan_key_check(&s, &object.key).ok());
         checks.keys.push(figures(state, planned).await);
+        let example = match set(&object.dataset) {
+            Some(s) => examples(state, &s, &object.key).await,
+            None => None,
+        };
+        checks.examples.push(example);
     }
     for link in &model.links {
         let find = |name: &str| model.objects.iter().find(|o| o.name == name);
@@ -791,7 +829,23 @@ pub async fn checks(state: &Arc<AppState>, model: &Model) -> Arc<Checks> {
             .object(&rule.object)
             .and_then(|o| set(&o.dataset))
             .and_then(|s| beam_odata::plan_rule(&s, &rule.column, &rule.check()).ok());
-        checks.rules.push(figures(state, planned).await);
+        let counted = figures(state, planned).await;
+        checks.rules.push(counted);
+        let breakers = match counted {
+            Some([_, 0.0]) => Some(Vec::new()),
+            Some(_) => {
+                let planned = model.object(&rule.object).and_then(|o| {
+                    let s = set(&o.dataset)?;
+                    beam_odata::plan_rule_breakers(&s, &o.key, &rule.column, &rule.check(), EXAMPLES).ok()
+                });
+                match planned {
+                    Some(p) => feed::run(state, p.sql, &p.params, 2).await.ok(),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        checks.breakers.push(breakers);
     }
     let checks = Arc::new(checks);
     *kept = Some((std::time::Instant::now(), checks.clone()));
@@ -936,6 +990,100 @@ pub async fn metric(
     Ok(answer)
 }
 
+/// A cell's value as text: empty stays visibly empty.
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Null => "(empty)".into(),
+        Value::String(text) => text.clone(),
+        Value::Number(n) => n.as_f64().map_or_else(|| n.to_string(), format_number),
+        other => other.to_string(),
+    }
+}
+
+fn example_rows(found: Option<&Examples>) -> Markup {
+    match found {
+        Some((columns, rows)) if !rows.is_empty() => html! {
+            details.examples {
+                summary { "Example rows" }
+                table {
+                    thead { tr { @for c in columns { th { (c) } } } }
+                    tbody { @for row in rows { tr { @for v in row { td { (shown(v)) } } } } }
+                }
+            }
+        },
+        _ => html! {},
+    }
+}
+
+fn breaking_rows(rule: &Rule, key: &str, found: Option<&Vec<Vec<Value>>>) -> Markup {
+    match found {
+        Some(rows) if !rows.is_empty() => html! {
+            details.examples {
+                summary { "First breaking rows" }
+                ul { @for row in rows {
+                    li { code { (key) } " " (row.first().map(shown).unwrap_or_default()) ": " code { (rule.column) } " is " (row.get(1).map(shown).unwrap_or_default()) }
+                } }
+            }
+        },
+        _ => html! {},
+    }
+}
+
+/// What the rows of `dataset` are, by the model, shown where people read
+/// them rather than only on the Model page. Nothing when the model does
+/// not describe the dataset.
+pub fn card(state: &AppState, dataset: &str) -> Markup {
+    let Some(model) = state.model() else {
+        return html! {};
+    };
+    let object = model.objects.iter().find(|o| o.dataset == dataset);
+    let joined = model.links.iter().find(|l| model.joined(l) == dataset);
+    let summary = match (object, joined) {
+        (Some(o), _) => format!("Each row is one {}, told apart by {}.", o.label(), o.key),
+        (None, Some(l)) => format!(
+            "Each row is one {}, with the {} it names in {} added alongside.",
+            l.from, l.to, l.column
+        ),
+        (None, None) => return html! {},
+    };
+    let name = object.map(|o| o.name.as_str());
+    let links: Vec<&Link> = model
+        .links
+        .iter()
+        .filter(|l| Some(l.from.as_str()) == name || Some(l.to.as_str()) == name)
+        .collect();
+    let metrics: Vec<&Metric> = model
+        .metrics
+        .iter()
+        .filter(|m| Some(m.object.as_str()) == name)
+        .collect();
+    let rules: Vec<&Rule> = model.rules.iter().filter(|r| Some(r.object.as_str()) == name).collect();
+    html! {
+        details.model-card {
+            summary { (summary) }
+            @if let Some(o) = object {
+                @if !o.synonyms.is_empty() { p { "Also called " (o.synonyms.join(", ")) "." } }
+                @if let Some(text) = &o.description { p { (text) } }
+            }
+            @if let Some(l) = joined {
+                p { "Columns from the " (l.to) " start with " code { (l.to.to_lowercase()) "_" } "." }
+            }
+            @if !links.is_empty() {
+                ul { @for l in &links { li { (l.forward()) " " (l.backward()) } } }
+            }
+            @if !metrics.is_empty() {
+                p { "Metrics: " }
+                ul { @for m in &metrics { li { strong { (m.label()) } ": " (m.definition()) } } }
+            }
+            @if !rules.is_empty() {
+                p { "Rules: " }
+                ul { @for r in &rules { li { strong { (r.name) } ": " (r.meaning()) } } }
+            }
+            p { a href="/model" { "See the whole model" } }
+        }
+    }
+}
+
 /// "1 row", "2 rows", in the page's number format.
 fn counted(n: f64, one: &str, many: &str) -> String {
     format!("{} {}", format_number(n), if n == 1.0 { one } else { many })
@@ -993,13 +1141,17 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 } }
                 section.panel {
                     h2 { "Objects" }
+                    (crate::learn::spot("words", "these are the other names people use; search and assistants accept them too."))
+                    p.hint { "Each object is a kind of thing. Its dataset holds one row per thing, told apart by its key. “Also called” lists the other names people use." }
+                    (crate::learn::spot("objects", "open Example rows under an object to see real ones."))
                     div.tablewrap { table {
                         thead { tr { th { "Object" } th { "Also called" } th { "Dataset and key" } th { "Check" } } }
                         tbody {
                             @for (index, object) in model.objects.iter().enumerate() {
                                 tr {
                                     th scope="row" { (object.label())
-                                        @if let Some(text) = &object.description { p.hint { (text) } } }
+                                        @if let Some(text) = &object.description { p.hint { (text) } }
+                                        (example_rows(checks.examples.get(index).and_then(Option::as_ref))) }
                                     td { (object.synonyms.join(", ")) }
                                     td { a href={ "/datasets/" (object.dataset) } { (object.dataset) } " by " code { (object.key) } }
                                     td { (key_status(checks.keys.get(index).copied().flatten())) }
@@ -1011,6 +1163,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 @if !model.metrics.is_empty() {
                     section.panel {
                         h2 { "Metrics" }
+                        (crate::learn::spot("metrics", "each number has one definition, worked out the same way for everyone."))
                         div.tablewrap { table {
                             thead { tr { th { "Metric" } th { "Definition" } th.num { "Current value" } } }
                             tbody {
@@ -1029,6 +1182,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 @if !model.rules.is_empty() {
                     section.panel {
                         h2 { "Rules" }
+                        @if model.metrics.is_empty() { (crate::learn::spot("metrics", "the check says how many rows break each rule; open them before relying on the data.")) }
                         div.tablewrap { table {
                             thead { tr { th { "Rule" } th { "Meaning" } th { "Check" } } }
                             tbody {
@@ -1037,7 +1191,8 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                         th scope="row" { (rule.name)
                                             @if let Some(text) = &rule.description { p.hint { (text) } } }
                                         td { (rule.meaning()) }
-                                        td { (rule_status(checks.rules.get(index).copied().flatten())) }
+                                        td { (rule_status(checks.rules.get(index).copied().flatten()))
+                                            (breaking_rows(rule, model.object(&rule.object).map_or("", |o| o.key.as_str()), checks.breakers.get(index).and_then(Option::as_ref))) }
                                     }
                                 }
                             }
@@ -1047,6 +1202,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 section.panel {
                     h2 { "Links" }
                     @if model.links.is_empty() { p.empty { "No links declared." } } @else {
+                        (crate::learn::spot("links", "read both sentences: they say how many, each way."))
                         div.tablewrap { table {
                             thead { tr { th { "Link" } th { "Meaning" } th { "Joined dataset" } th { "Check" } } }
                             tbody {

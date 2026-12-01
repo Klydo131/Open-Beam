@@ -254,6 +254,52 @@ pub enum RuleCheck {
 /// Rows of `set` that break `check` on `column`: returns one row of
 /// `(rows, breaking)`. Values from the rule are bound, never written in.
 pub fn plan_rule(set: &EntitySet, column: &str, check: &RuleCheck) -> Result<Summary, QueryError> {
+    let (breaks, params) = breaking_condition(set, column, check)?;
+    let breaking = match check {
+        RuleCheck::Unique => {
+            let c = quote_ident(column);
+            format!("count({c}) - count(DISTINCT {c})")
+        }
+        _ => format!("count(*) FILTER (WHERE {breaks})"),
+    };
+    Ok(Summary {
+        sql: format!(
+            "SELECT CAST(count(*) AS DOUBLE), CAST({breaking} AS DOUBLE) FROM {}",
+            quote_ident(&set.name)
+        ),
+        params,
+        ordered: false,
+    })
+}
+
+/// The first `limit` rows that break a rule, in `key` order: returns
+/// `(key TEXT, value TEXT)` rows, so a person can see what breaking it
+/// looks like in their own data.
+pub fn plan_rule_breakers(
+    set: &EntitySet,
+    key: &str,
+    column: &str,
+    check: &RuleCheck,
+    limit: u32,
+) -> Result<Summary, QueryError> {
+    let (breaks, params) = breaking_condition(set, column, check)?;
+    let key = set
+        .property(key)
+        .ok_or_else(|| QueryError::UnknownProperty(key.to_string()))?;
+    let key = quote_ident(&key.name);
+    let c = quote_ident(column);
+    Ok(Summary {
+        sql: format!(
+            "SELECT CAST({key} AS VARCHAR), CAST({c} AS VARCHAR) FROM {} WHERE {breaks} ORDER BY {key} LIMIT {limit}",
+            quote_ident(&set.name)
+        ),
+        params,
+        ordered: true,
+    })
+}
+
+/// A row condition that holds exactly for the rows breaking the rule.
+fn breaking_condition(set: &EntitySet, column: &str, check: &RuleCheck) -> Result<(String, Vec<Literal>), QueryError> {
     let property = set
         .property(column)
         .ok_or_else(|| QueryError::UnknownProperty(column.to_string()))?;
@@ -264,8 +310,13 @@ pub fn plan_rule(set: &EntitySet, column: &str, check: &RuleCheck) -> Result<Sum
     );
     let mut params = Vec::new();
     let breaking = match check {
-        RuleCheck::Present => format!("count(*) FILTER (WHERE {c} IS NULL)"),
-        RuleCheck::Unique => format!("count({c}) - count(DISTINCT {c})"),
+        RuleCheck::Present => format!("{c} IS NULL"),
+        // Every row sharing its value with another; counted by `plan_rule`
+        // as the values beyond the first of each.
+        RuleCheck::Unique => format!(
+            "{c} IN (SELECT {c} FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1)",
+            quote_ident(&set.name)
+        ),
         RuleCheck::Between { min, max } => {
             if !numeric || (min.is_none() && max.is_none()) {
                 return Err(QueryError::InvalidValue("between"));
@@ -281,7 +332,7 @@ pub fn plan_rule(set: &EntitySet, column: &str, check: &RuleCheck) -> Result<Sum
                     Some(_) => return Err(QueryError::InvalidValue("between")),
                 }
             }
-            format!("count(*) FILTER (WHERE {})", sides.join(" OR "))
+            format!("({})", sides.join(" OR "))
         }
         RuleCheck::OneOf(values) => {
             if property.edm != EdmType::String || values.is_empty() {
@@ -289,17 +340,10 @@ pub fn plan_rule(set: &EntitySet, column: &str, check: &RuleCheck) -> Result<Sum
             }
             params.extend(values.iter().map(|v| Literal::Text(v.clone())));
             let marks = vec!["?"; values.len()].join(", ");
-            format!("count(*) FILTER (WHERE {c} IS NOT NULL AND {c} NOT IN ({marks}))")
+            format!("{c} IS NOT NULL AND {c} NOT IN ({marks})")
         }
     };
-    Ok(Summary {
-        sql: format!(
-            "SELECT CAST(count(*) AS DOUBLE), CAST({breaking} AS DOUBLE) FROM {}",
-            quote_ident(&set.name)
-        ),
-        params,
-        ordered: false,
-    })
+    Ok((breaking, params))
 }
 
 /// How often records repeat: returns one row of `(groups, extra)` where

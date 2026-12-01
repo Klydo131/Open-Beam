@@ -337,3 +337,11 @@ main.deck { height: 100vh; max-width: none; margin: 0; padding: 0; overflow-y: a
 .overview-card:hover { border-color: var(--accent); text-decoration: none; }
 .overview-card .chart { width: 100%; max-height: 22vh; }
 @media print { .slide-actions { display: none; } }
+
+/* What the rows are, by the model, on dataset pages; example rows on the Model page. */
+details.model-card { margin: 0.6rem 0 1rem; padding: 0.5rem 0.8rem; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); max-width: 48rem; }
+details.model-card > summary { margin-top: 0; font-weight: 600; color: var(--text); }
+details.model-card p, details.model-card ul { margin: 0.4rem 0; }
+details.examples > summary { margin-top: 0.4rem; font-weight: 400; font-size: 0.9em; }
+details.examples table { font-size: 0.85em; margin-top: 0.3rem; }
+details.examples ul { margin: 0.3rem 0; padding-left: 1.1rem; font-size: 0.9em; font-weight: 400; }

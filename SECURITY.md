@@ -125,7 +125,10 @@ Against attacks that need no account:
 - **The model (ontology) is written by an administrator** and trusted like
   `beam.toml`. It may only name datasets from the configuration, never
   uploads, so it cannot reveal a private dataset. AI assistants receive it
-  marked as a description of the data, not instructions. Administrators
+  marked as a description of the data, not instructions. The Model page
+  shows a few example rows of each object and the first rows breaking
+  each rule; these come from configured datasets, which every account
+  can read already. Administrators
   can change it on the Model page. Saving replaces the model file, which
   needs write access to the folder that holds it; without that access a
   change is refused and nothing changes.

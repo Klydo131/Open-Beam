@@ -3690,6 +3690,31 @@ async fn the_model_is_checked_against_the_data_and_shared_with_assistants() {
     assert!(page.body.contains("Each of 120 rows has its own key"));
     assert!(page.body.contains("All 4 point to one"));
     assert!(page.body.contains("Each Sale names one Item in"));
+    assert!(page
+        .body
+        .contains("One Item can be named by any number of Sale rows, or by none."));
+    // Where people read the rows, the model says what they are.
+    let table = get(&site, "/datasets/sales", Some(&ada)).await;
+    assert!(
+        table.body.contains("Each row is one Sale, told apart by order_id.")
+            && table.body.contains("Also called order, purchase.")
+            && table.body.contains("One Item can be named by any number of Sale rows"),
+        "{}",
+        table.body
+    );
+    let chart = get(&site, "/datasets/many/chart", Some(&ada)).await;
+    assert!(chart.body.contains("Each row is one Item, told apart by id."));
+    let joined = get(&site, "/datasets/sales_with_many", Some(&ada)).await;
+    assert!(joined
+        .body
+        .contains("Each row is one Sale, with the Item it names in order_id added alongside."));
+    // The model is taught to everyone, with Try it on the Model page.
+    let learn = get(&site, "/learn", Some(&ada)).await;
+    assert!(learn.body.contains("Understand the model"));
+    assert!(learn.body.contains("href=\"/model#learn-links\""));
+    for spot in ["objects", "words", "links"] {
+        assert!(page.body.contains(&format!("id=\"learn-{spot}\"")), "{spot}");
+    }
     // Uploads cannot change what the model describes, so even after one
     // the checks are not run again.
     let saved = upload(&site, &ada, &csrf, "other.csv", b"id\n1\n", "other").await;
@@ -3723,6 +3748,15 @@ async fn the_model_is_checked_against_the_data_and_shared_with_assistants() {
         .await
         .body
         .contains("No model has been written yet"));
+    assert!(!get(&bare, "/datasets/sales", Some(&ada))
+        .await
+        .body
+        .contains("model-card"));
+    let learn = get(&bare, "/learn", Some(&ada)).await;
+    assert!(learn
+        .body
+        .contains("No model has been written yet; an administrator can write one."));
+    assert!(!learn.body.contains("href=\"/model#learn-links\""));
     let token = new_token(&bare, &ada, &csrf, "t").await;
     assert_eq!(
         mcp_call(&bare, &token, "describe_model", json!({})).await["objects"],
@@ -3993,8 +4027,25 @@ async fn rules_say_what_correct_data_looks_like_and_count_the_rows_that_break_th
         assert!(page.body.contains(expected), "missing {expected:?}");
     }
     assert_eq!(page.body.matches("1 row breaks it").count(), 2);
-    // Only counts are shown, never the values that break a rule.
+    // The first breaking rows are shown, so people see what breaking
+    // looks like; values are text, never markup.
+    assert_eq!(
+        page.body.matches("First breaking rows").count(),
+        3,
+        "none for the kept rule"
+    );
+    for row in [
+        "<code>order_id</code> 1: <code>amount</code> is 10.5",
+        "<code>order_id</code> 4: <code>amount</code> is 40",
+        "<code>order_id</code> 4: <code>region</code> is &lt;script&gt;alert(1)&lt;/script&gt;",
+        "<code>order_id</code> 4: <code>shipped_at</code> is (empty)",
+    ] {
+        assert!(page.body.contains(row), "missing {row:?}");
+    }
     assert!(!page.body.contains("<script>"));
+    // Real rows, so the object is not only a definition.
+    assert!(page.body.contains("Example rows"));
+    assert!(page.body.contains("<td>30.25</td>"), "{}", page.body);
     let token = new_token(&site, &ada, &csrf, "t").await;
     let described = mcp_call(&site, &token, "describe_model", json!({})).await;
     assert_eq!(described["rules"][2]["meaning"], "Every Sale has a shipped_at");
@@ -4036,6 +4087,23 @@ async fn each_kind_of_rule_counts_exactly_the_rows_that_break_it() {
         (4.0, 1.0)
     );
     assert_eq!(breaking("id", Unique).await, (4.0, 1.0));
+    // The rows shown as breaking a rule are the ones it counts against.
+    let first = |column: &'static str, check: beam_odata::RuleCheck| {
+        let (state, set) = (state.clone(), set.clone());
+        async move {
+            let planned = beam_odata::plan_rule_breakers(&set, "id", column, &check, 3).unwrap();
+            crate::feed::run(&state, planned.sql, &planned.params, 2).await.unwrap()
+        }
+    };
+    assert_eq!(
+        first("id", Unique).await,
+        vec![vec![json!("3"), json!("3")], vec![json!("3"), json!("3")]]
+    );
+    assert_eq!(
+        first("region", OneOf(vec!["EU".into(), "US".into()])).await,
+        vec![vec![json!("3"), json!("XX")]]
+    );
+    assert_eq!(first("region", Present).await, vec![vec![json!("2"), Value::Null]]);
     use beam_odata::Literal::{Float, Int};
     // 50 is above the maximum; an empty amount breaks no bound.
     assert_eq!(

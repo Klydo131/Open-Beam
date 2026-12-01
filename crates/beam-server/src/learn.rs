@@ -33,6 +33,8 @@ enum Audience {
     /// People who look after a dataset: its owner, or an administrator.
     Curator,
     Administrator,
+    /// Everyone, about the model: the central idea of how the data fits.
+    Model,
 }
 
 /// Where "Try it" goes.
@@ -127,6 +129,56 @@ const LESSONS: &[Lesson] = &[
         point: 2,
         place: Place::Table,
         audience: Audience::Everyone,
+    },
+    Lesson {
+        id: "objects",
+        title: "See what one row is",
+        steps: &[
+            "Choose Model. Each object is a kind of thing, such as a customer.",
+            "Its dataset holds one row per thing; the key tells rows apart.",
+            "Open Example rows to see real ones.",
+        ],
+        picture: &["Object", "Dataset and key", "Example rows"],
+        point: 2,
+        place: Place::Model,
+        audience: Audience::Model,
+    },
+    Lesson {
+        id: "words",
+        title: "Use the words your team uses",
+        steps: &[
+            "On the Model page, “Also called” lists other names for each object.",
+            "Colleagues and AI assistants use these words to find the right data.",
+        ],
+        picture: &["Object", "Also called"],
+        point: 1,
+        place: Place::Model,
+        audience: Audience::Model,
+    },
+    Lesson {
+        id: "links",
+        title: "Follow a link between objects",
+        steps: &[
+            "Under Links, read both sentences: they say how many, each way.",
+            "Open the joined dataset to see both sides in one table.",
+        ],
+        picture: &["Link", "Meaning", "Joined dataset"],
+        point: 1,
+        place: Place::Model,
+        audience: Audience::Model,
+    },
+    Lesson {
+        id: "metrics",
+        title: "Check a number before trusting it",
+        steps: &[
+            "Under Metrics, each number has one definition everyone shares.",
+            "Under Rules, the check says how many rows break each rule.",
+            "Open the breaking rows before relying on the data.",
+        ],
+        picture: &["Metric", "Definition", "Current value"],
+        point: 1,
+        place: Place::Model,
+        audience: Audience::Model,
     },
     Lesson {
         id: "add",
@@ -276,6 +328,7 @@ fn try_it(
     visible: &[Entry],
     account: &beam_accounts::Account,
     presentable: Option<String>,
+    modelled: bool,
 ) -> Result<String, &'static str> {
     let anchor = format!("#learn-{}", lesson.id);
     let any = visible.first().map(|e| e.set.name.clone());
@@ -294,6 +347,9 @@ fn try_it(
         Place::Home => format!("/{anchor}"),
         Place::AddData => format!("/data/new{anchor}"),
         Place::Accounts => format!("/admin/accounts{anchor}"),
+        Place::Model if lesson.audience == Audience::Model && !modelled => {
+            return Err("No model has been written yet; an administrator can write one.")
+        }
         Place::Model => format!("/model{anchor}"),
         Place::Table => format!(
             "/datasets/{}{anchor}",
@@ -338,8 +394,9 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .find(|e| state.accounts.questions(&e.set.name).is_ok_and(|q| !q.is_empty()))
         .map(|e| e.set.name.clone());
     let admin = account.role == Role::Admin;
+    let modelled = state.model().is_some();
     let shown = |audience: Audience| match audience {
-        Audience::Everyone | Audience::Curator => true,
+        Audience::Everyone | Audience::Curator | Audience::Model => true,
         Audience::Administrator => admin,
     };
     let section = |heading: &str, audience: Audience| {
@@ -354,7 +411,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                 h3 { (lesson.title) }
                                 (picture(lesson))
                                 ol.learn-steps { @for step in lesson.steps { li { (step) } } }
-                                @match try_it(lesson, &visible, account, presentable.clone()) {
+                                @match try_it(lesson, &visible, account, presentable.clone(), modelled) {
                                     Ok(href) => a.button href=(href) { "Try it" },
                                     Err(why) => p.hint { (why) },
                                 }
@@ -371,6 +428,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             p.lede { "Short lessons, one task each. Read the steps, then select Try it: the real page opens and an arrow shows where to start." }
         } }
         (section("The basics", Audience::Everyone))
+        (section("Understand the model", Audience::Model))
         (section("Look after your data", Audience::Curator))
         (section("For administrators", Audience::Administrator))
         p.hint { "Longer guides, for installing and running Open Beam, are in the project's docs/guides folder." }
