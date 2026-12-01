@@ -5756,3 +5756,30 @@ async fn following_next_skip_as_the_developers_page_does_reads_every_row() {
         .json();
     assert!(capped["next_skip"].is_null());
 }
+
+#[tokio::test]
+async fn out_of_range_numbers_in_a_formula_give_empty_values_not_a_broken_view() {
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    for formula in [
+        "LEFT(region%2C+99999999999)",
+        "sold_on+%2B+999999999999",
+        "ROUND(amount%2C+99999999999)",
+    ] {
+        let page = get(
+            &site,
+            &format!("/datasets/sales?calc_name=x&calc={formula}"),
+            Some(&bob),
+        )
+        .await
+        .body;
+        assert!(!page.contains("role=\"alert\""), "{formula}: {page}");
+        assert!(page.contains("Rows 1–4 of 4"), "{formula}");
+    }
+    // A number too large to write exactly is refused, never read as a name.
+    let huge = "9".repeat(400);
+    let page = get(&site, &format!("/datasets/sales?calc_name=x&calc={huge}"), Some(&bob))
+        .await
+        .body;
+    assert!(page.contains("too large a number"), "{page}");
+}

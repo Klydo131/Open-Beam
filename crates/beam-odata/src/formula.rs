@@ -18,6 +18,9 @@
 
 use crate::{quote_ident, EdmType, EntitySet};
 
+/// Most days a date may be moved by: about 8,000 years either way.
+const MAX_DAYS: u32 = 3_000_000;
+
 /// Longest formula accepted, and deepest nesting.
 pub const MAX_LENGTH: usize = 500;
 const MAX_DEPTH: usize = 32;
@@ -154,9 +157,16 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
                     i += 1;
                 }
                 let text: String = chars[start..i].iter().collect();
-                out.push(Token::Number(
-                    text.parse().map_err(|_| format!("{text} is not a number."))?,
-                ));
+                let n: f64 = text.parse().map_err(|_| format!("{text} is not a number."))?;
+                // Written into SQL as digits: infinity would print as `inf`,
+                // which the engine would read as a column's name.
+                if !n.is_finite() {
+                    return Err(format!(
+                        "{} is too large a number.",
+                        text.chars().take(20).collect::<String>()
+                    ));
+                }
+                out.push(Token::Number(n));
             }
             c if c.is_alphabetic() || c == '_' => {
                 let start = i;
@@ -263,8 +273,14 @@ impl Parser<'_> {
             // A date plus or minus days stays a date; two dates give days.
             left = match (left.kind, op, right.kind) {
                 (Kind::Number, _, Kind::Number) => number(format!("({} {op} {})", left.sql, right.sql)),
+                // Out-of-range day counts give an empty value, as dividing by
+                // zero does, rather than failing the whole view.
                 (Kind::Date, _, Kind::Number) => Part {
-                    sql: format!("CAST({} {op} CAST({} AS INTEGER) AS DATE)", left.sql, right.sql),
+                    sql: format!(
+                        "(CASE WHEN abs({r}) <= {MAX_DAYS} THEN CAST({} {op} TRY_CAST({r} AS INTEGER) AS DATE) END)",
+                        left.sql,
+                        r = right.sql
+                    ),
                     kind: Kind::Date,
                 },
                 (Kind::Date, "-", Kind::Date) => {
@@ -331,7 +347,8 @@ impl Parser<'_> {
 
     fn primary(&mut self) -> Result<Part, String> {
         match self.next() {
-            Some(Token::Number(n)) => Ok(number(format!("CAST({n:?} AS DOUBLE)"))),
+            Some(Token::Number(n)) if n.is_finite() => Ok(number(format!("CAST({n:?} AS DOUBLE)"))),
+            Some(Token::Number(_)) => Err("A number is too large.".into()),
             Some(Token::Text(t)) => Ok(Part {
                 sql: format!("'{}'", t.replace('\'', "''")),
                 kind: Kind::Text,
@@ -457,7 +474,7 @@ impl Parser<'_> {
                 needs(Kind::Number, 0)?;
                 let places = if args.len() == 2 {
                     needs(Kind::Number, 1)?;
-                    format!("CAST({} AS INTEGER)", a(1))
+                    format!("TRY_CAST({} AS INTEGER)", a(1))
                 } else {
                     "0".into()
                 };
@@ -498,7 +515,7 @@ impl Parser<'_> {
                 needs(Kind::Text, 0)?;
                 let n = if args.len() == 2 {
                     needs(Kind::Number, 1)?;
-                    format!("greatest(CAST({} AS INTEGER), 0)", a(1))
+                    format!("greatest(TRY_CAST({} AS INTEGER), 0)", a(1))
                 } else {
                     "1".into()
                 };
@@ -607,6 +624,20 @@ mod tests {
             "1 2",
         ] {
             assert!(compile(bad, &set()).is_err(), "{bad} should be refused");
+        }
+        // A number too large for a double would be written as `inf`, which
+        // the engine reads as a column's name.
+        let huge = "9".repeat(400);
+        assert!(compile(&huge, &set()).unwrap_err().contains("too large"));
+        for formula in [
+            "amount * 2",
+            "LEFT(region, 3)",
+            "ROUND(amount, 2)",
+            "sold_on + 5",
+            "123456789.5",
+        ] {
+            let (sql, _) = compile(formula, &set()).unwrap();
+            assert!(!sql.contains("inf") && !sql.contains("NaN"), "{sql}");
         }
         let deep = "(".repeat(40) + "1" + &")".repeat(40);
         assert!(compile(&deep, &set()).is_err());

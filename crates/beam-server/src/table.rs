@@ -487,7 +487,12 @@ pub async fn dataset(
     let mut rows = Vec::new();
     let mut ran = None;
     let mut total = 0;
-    let failed = "That filter could not be applied. Check the value and try again.";
+    // Say which choice could have failed: the filter, a formula, or both.
+    let failed = match (view.filter.is_some(), query.calc.is_empty()) {
+        (_, true) => "That filter could not be applied. Check the value and try again.",
+        (false, false) => "A calculated column could not be worked out for these rows. Check its formula.",
+        (true, false) => "That view could not be worked out. Check the filter value and the calculated columns.",
+    };
     match beam_odata::plan(set, &options, PAGE_ROWS) {
         Ok(plan) => {
             ran = Some(feed::shown_query(&plan.rows_sql, &plan.rows_params));
