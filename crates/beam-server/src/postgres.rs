@@ -133,6 +133,10 @@ struct Connection {
     /// The client's address, for the security record.
     from: std::net::IpAddr,
     account: Option<Account>,
+    /// The token the connection signed in with, checked again before each
+    /// statement: one that expires or is revoked, or an account that is
+    /// disabled, ends the connection instead of lasting while it is open.
+    secret: Option<String>,
     /// Prepared statements with the parameter types the client declared.
     statements: std::collections::HashMap<String, (Prepared, Vec<i32>)>,
     portals: std::collections::HashMap<String, Portal>,
@@ -158,6 +162,7 @@ impl Connection {
             state,
             from,
             account: None,
+            secret: None,
             statements: Default::default(),
             portals: Default::default(),
         }
@@ -224,6 +229,7 @@ impl Connection {
         }
         let secret = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body)).into_owned();
         let state = self.state.clone();
+        let kept = secret.clone();
         let account = tokio::task::spawn_blocking(move || state.accounts.token_account(&secret).ok().flatten())
             .await
             .ok()
@@ -274,7 +280,29 @@ impl Connection {
         self.send(&out).await?;
         self.flush().await?;
         self.account = Some(account);
+        self.secret = Some(kept);
         Ok(true)
+    }
+
+    /// Looks the token up again, keeping the account's current state and
+    /// the token's current limits. `false` when it no longer signs in.
+    async fn still_signed_in(&mut self) -> bool {
+        let (Some(secret), Some(was)) = (self.secret.clone(), self.account.clone()) else {
+            return false;
+        };
+        let state = self.state.clone();
+        let now = tokio::task::spawn_blocking(move || state.accounts.token_account(&secret).ok().flatten())
+            .await
+            .ok()
+            .flatten()
+            .filter(|account| account.id == was.id);
+        match now {
+            Some(account) => {
+                self.account = Some(account);
+                true
+            }
+            None => false,
+        }
     }
 
     async fn serve_messages(&mut self) -> std::io::Result<()> {
@@ -290,6 +318,23 @@ impl Connection {
             let body = read_body(&mut self.reader, length).await?;
             if skipping && tag != b'S' {
                 continue;
+            }
+            // Every statement is read and run as the token allows now.
+            if matches!(tag, b'Q' | b'P' | b'E') && !self.still_signed_in().await {
+                crate::audit::record(
+                    "token_refused",
+                    "failure",
+                    self.account.as_ref(),
+                    Some(self.from),
+                    serde_json::json!({ "via": "postgres", "reason": "expired, revoked or disabled during the connection" }),
+                );
+                self.send(&fatal_message(
+                    "28000",
+                    "this API token no longer signs in: it expired or was revoked, or the account was disabled",
+                ))
+                .await?;
+                self.flush().await?;
+                return Ok(());
             }
             let outcome = match tag {
                 b'Q' => {
@@ -660,6 +705,17 @@ fn ready() -> Vec<u8> {
 
 fn command_complete(tag: &str) -> Vec<u8> {
     message(b'C', &cstr(tag))
+}
+
+/// An error that ends the connection.
+fn fatal_message(code: &str, text: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (field, value) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', text)] {
+        body.push(field);
+        body.extend(cstr(value));
+    }
+    body.push(0);
+    message(b'E', &body)
 }
 
 pub fn error_message(code: &str, text: &str) -> Vec<u8> {

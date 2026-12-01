@@ -5801,3 +5801,27 @@ async fn a_review_page_works_out_its_readings_once() {
         "reloads do no work again"
     );
 }
+
+#[tokio::test]
+async fn an_open_postgres_connection_ends_when_its_token_is_revoked() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let token = new_token(&site, &bob, &csrf, "psql").await;
+    let port = postgres_port(&site).await;
+    let client = pg_connect(port, "bob", &token).await.unwrap();
+    assert_eq!(
+        pg_text(&client, "SELECT count(*) FROM sales").await,
+        vec![vec![Some("4".into())]]
+    );
+    let bob_id = site.state.accounts.find("bob").unwrap().unwrap().id;
+    let id = site.state.accounts.tokens(bob_id).unwrap()[0].id;
+    site.state.accounts.revoke_token(bob_id, id).unwrap();
+    // The next statement on the same connection is refused, and it ends.
+    let refused = client.simple_query("SELECT count(*) FROM sales").await.unwrap_err();
+    assert!(format!("{refused:?}").contains("no longer signs in"), "{refused:?}");
+    assert!(
+        client.simple_query("SELECT 1").await.is_err(),
+        "the connection is closed"
+    );
+    assert!(pg_connect(port, "bob", &token).await.is_err());
+}
