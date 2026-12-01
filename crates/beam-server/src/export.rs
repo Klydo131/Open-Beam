@@ -398,6 +398,20 @@ async fn export(
         .into_response()
 }
 
+/// A file to download, named `file_name` (a plain name made by the server).
+pub fn attachment(bytes: Vec<u8>, content_type: &'static str, file_name: &str) -> Response {
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{file_name}\""))
+        .unwrap_or(HeaderValue::from_static("attachment"));
+    (
+        [
+            (CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// A Power BI Desktop connection file (.pbids): opening it starts Power
 /// BI on this server's data feed, asks for the Open Beam sign-in, and lists
 /// the datasets to choose from. It holds the address only, never a

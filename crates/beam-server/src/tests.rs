@@ -5625,3 +5625,60 @@ async fn values_show_as_shares_and_running_totals_only_where_they_add_up() {
     .body;
     assert!(avg.contains("Shares are shown for counts and sums") && !avg.contains("%</td>"));
 }
+
+#[tokio::test]
+async fn a_pivot_downloads_as_the_figures_shown_with_numbers_as_numbers() {
+    use calamine::{Data, Reader, Xlsx};
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let view = "/datasets/sales/pivot?agg=sum&measure=amount&rows=region&columns=sold_on&bucket=month";
+    let page = get(&site, view, Some(&bob)).await.body;
+    assert!(
+        page.contains("&amp;download=xlsx\" download>Download Excel</a>"),
+        "{page}"
+    );
+    let read = |bytes: Vec<u8>| {
+        let mut book: Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(book.sheet_names(), vec!["Pivot".to_string(), "About".to_string()]);
+        book.worksheet_range("Pivot").unwrap()
+    };
+    let fetch = |uri: String| {
+        let (app, bob) = (site.app.clone(), bob.clone());
+        async move {
+            let request = Request::builder()
+                .uri(uri)
+                .header(HOST, "beam.test:9000")
+                .header(COOKIE, &bob)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let named = response.headers()["content-disposition"].to_str().unwrap().to_string();
+            (named, response.into_body().collect().await.unwrap().to_bytes().to_vec())
+        }
+    };
+    let (named, bytes) = fetch(format!("{view}&download=xlsx")).await;
+    assert!(named.contains("sales_pivot.xlsx"), "{named}");
+    let grid = read(bytes);
+    assert_eq!(
+        grid.get((0, 0)),
+        Some(&Data::String("Sum of amount by region and sold_on (month)".into()))
+    );
+    assert_eq!(grid.get((2, 1)), Some(&Data::String("2024-01".into())));
+    // EU is the largest row; its January cell and its total are numbers.
+    assert_eq!(grid.get((3, 0)), Some(&Data::String("EU".into())));
+    assert_eq!(grid.get((3, 1)), Some(&Data::Float(10.5)));
+    assert_eq!(grid.get((3, 5)), Some(&Data::Float(40.75)));
+    assert_eq!(grid.get((6, 5)), Some(&Data::Float(100.75)), "the grand total");
+    // Shares are fractions with a % format, as Excel itself stores them.
+    let shares = read(fetch(format!("{view}&show=row&download=xlsx")).await.1);
+    let Some(Data::Float(eu_jan)) = shares.get((3, 1)) else {
+        panic!("a number")
+    };
+    assert!((eu_jan - 10.5 / 40.75).abs() < 1e-9, "{eu_jan}");
+    // Markup in a label is text in the file, never a formula or markup run.
+    assert_eq!(
+        shares.get((4, 0)),
+        Some(&Data::String("<script>alert(1)</script>".into()))
+    );
+}

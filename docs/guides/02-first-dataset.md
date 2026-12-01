@@ -132,6 +132,8 @@ for each `region` across each month of `sold_on`.
   column** or **% of grand total**, following Excel's rules (in % of row,
   every row's total is 100%). Shares are offered for counts and sums,
   which add up; a share of an average would mean nothing.
+- **Download Excel** writes the pivot as shown, figures as numbers (shares
+  as percentages Excel can calculate with), with an About sheet.
 - Up to 12 columns (the largest) and 200 rows are shown; the totals always
   cover every row. A filter from the Table view still applies.
 

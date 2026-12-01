@@ -40,6 +40,8 @@ pub struct PivotQuery {
     measure: Option<String>,
     bucket: Option<String>,
     show: Option<String>,
+    /// `xlsx` downloads the pivot shown, as a workbook.
+    download: Option<String>,
     column: Option<String>,
     op: Option<String>,
     value: Option<String>,
@@ -301,6 +303,47 @@ pub async fn pivot(
     };
     carried.extend(calc.calc_pairs());
 
+    let title = format!("{} by {} and {}", what, named(rows_by), named(columns_by));
+    if query.download.as_deref() == Some("xlsx") {
+        let grid = Grid {
+            title: &title,
+            corner: format!("{} / {}", named(rows_by), named(columns_by)),
+            rows: &row_labels,
+            columns: &column_labels,
+            percent: show != Show::Value,
+        };
+        let filter = filter_text.clone();
+        let built = grid.workbook(
+            &set.name,
+            filter.as_deref(),
+            &cell,
+            &row_total,
+            &column_total,
+            grand_shown,
+        );
+        return match built {
+            Ok(bytes) => crate::export::attachment(
+                bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                &format!("{}_pivot.xlsx", set.name),
+            ),
+            Err(_) => web::message_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Something went wrong",
+                "The download could not be prepared.",
+            ),
+        };
+    }
+    let download = {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        for (key, value) in &pairs {
+            if key != "download" {
+                q.append_pair(key, value);
+            }
+        }
+        q.append_pair("download", "xlsx");
+        format!("/datasets/{}/pivot?{}", set.name, q.finish())
+    };
     let body = html! {
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         h1 { (set.name) }
@@ -347,7 +390,10 @@ pub async fn pivot(
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
         @if !row_labels.is_empty() {
             section.panel {
-                h2 { (what) " by " (named(rows_by)) " and " (named(columns_by)) }
+                div.titlebar {
+                    h2 { (title) }
+                    div.actions { a.button.quiet href=(download) download { "Download Excel" } }
+                }
                 @if more_columns > 0 || more_rows > 0 || cut {
                     p.hint {
                         @if more_columns > 0 { "The " (column_labels.len()) " largest of " (column_labels.len() + more_columns) " columns are shown. " }
@@ -396,6 +442,87 @@ pub async fn pivot(
         StatusCode::OK,
         layout(&format!("{} pivot", set.name), Some(&signed), body),
     )
+}
+
+/// A pivot as shown, for writing to a workbook.
+struct Grid<'a> {
+    title: &'a str,
+    corner: String,
+    rows: &'a [String],
+    columns: &'a [String],
+    /// Figures are percentages, written as fractions with a % format so
+    /// Excel, Power BI and Sheets see numbers, not text.
+    percent: bool,
+}
+
+impl Grid<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn workbook(
+        &self,
+        dataset: &str,
+        filter: Option<&str>,
+        cell: &dyn Fn(&str, &str) -> Option<f64>,
+        row_total: &dyn Fn(&str) -> Option<f64>,
+        column_total: &dyn Fn(&str) -> Option<f64>,
+        grand: Option<f64>,
+    ) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
+        use rust_xlsxwriter::{Format, Workbook};
+        let mut book = Workbook::new();
+        let bold = Format::new().set_bold();
+        let number = if self.percent {
+            Format::new().set_num_format("0.00%")
+        } else {
+            Format::new().set_num_format("#,##0.##")
+        };
+        let total = number.clone().set_bold();
+        let sheet = book.add_worksheet().set_name("Pivot")?;
+        // People's labels are written as text, never as formulas.
+        sheet.write_string_with_format(0, 0, self.title, &bold)?;
+        sheet.write_string_with_format(2, 0, &self.corner, &bold)?;
+        let last = self.columns.len() as u16 + 1;
+        for (i, col) in self.columns.iter().enumerate() {
+            sheet.write_string_with_format(2, i as u16 + 1, col, &bold)?;
+        }
+        sheet.write_string_with_format(2, last, "Total", &bold)?;
+        let put = |sheet: &mut rust_xlsxwriter::Worksheet, r: u32, c: u16, v: Option<f64>, f: &Format| match v {
+            Some(v) if v.is_finite() => sheet
+                .write_number_with_format(r, c, if self.percent { v / 100.0 } else { v }, f)
+                .map(|_| ()),
+            _ => Ok(()),
+        };
+        for (i, row) in self.rows.iter().enumerate() {
+            let r = 3 + i as u32;
+            sheet.write_string_with_format(r, 0, row, &bold)?;
+            for (j, col) in self.columns.iter().enumerate() {
+                put(sheet, r, j as u16 + 1, cell(row, col), &number)?;
+            }
+            put(sheet, r, last, row_total(row), &total)?;
+        }
+        let r = 3 + self.rows.len() as u32;
+        sheet.write_string_with_format(r, 0, "Total", &bold)?;
+        for (j, col) in self.columns.iter().enumerate() {
+            put(sheet, r, j as u16 + 1, column_total(col), &total)?;
+        }
+        put(sheet, r, last, grand, &total)?;
+        sheet.set_freeze_panes(3, 1)?;
+        sheet.autofit();
+        let about = book.add_worksheet().set_name("About")?;
+        let lines = [
+            ("Dataset", dataset.to_string()),
+            ("Pivot", self.title.to_string()),
+            ("Filter", filter.unwrap_or("none: every row").to_string()),
+            (
+                "Totals",
+                "Worked out from the rows, not by adding up the cells, so they are right for averages and smallest or largest values too.".to_string(),
+            ),
+        ];
+        for (i, (key, value)) in lines.iter().enumerate() {
+            about.write_string_with_format(i as u32, 0, *key, &bold)?;
+            about.write_string(i as u32, 1, value)?;
+        }
+        about.set_column_width(1, 90)?;
+        book.save_to_buffer()
+    }
 }
 
 #[cfg(test)]
