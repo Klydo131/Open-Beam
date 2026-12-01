@@ -93,6 +93,12 @@ Against attacks that need no account:
   private to their owner, the people they share with, and administrators.
 - **Feed clients send the password with each request.** This is how HTTP Basic
   authentication works; it is the method Excel and Power BI support for OData.
+- **Calculated columns are parsed, not passed on.** A formula is read by
+  Open Beam's own parser: names must be the dataset's columns and are
+  quoted, text is quoted, kinds are checked, and no function can name a
+  table, a file or a setting. A formula may be 500 characters, nest 32
+  deep and compile to at most 16 KB of SQL, so planning it stays quick;
+  the query time limit only starts once a query is planned.
 - **Queries are limited in time and memory.** Every query is cancelled after
   `query_timeout_seconds` (30 by default). The engine may use
   `memory_limit_mb` (half the computer's memory by default); a query needing
@@ -116,8 +122,11 @@ Against attacks that need no account:
   account is removed. A new token expires in 90 days unless its owner
   chooses otherwise (at most a year, or never), and can be limited to some
   datasets on every way in (RFC 9700, least privilege). Tokens made before
-  this existed never expire. Every token is read-only. Open Beam stores
-  only a digest of each token.
+  this existed never expire. Every token is read-only. An open PostgreSQL
+  connection looks its token up again before each statement, so one that
+  expires or is revoked, or an account that is disabled, ends it. A limited
+  token's AI assistant sees only the part of the model about its datasets.
+  Open Beam stores only a digest of each token.
 - **AI assistants read data you let them read.** The MCP endpoint is
   read-only and tells the assistant to treat dataset contents as data, but an
   assistant may still be misled by text inside a dataset. Connect assistants

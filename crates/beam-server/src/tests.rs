@@ -5900,3 +5900,67 @@ async fn a_pivot_download_cuts_labels_to_what_an_excel_cell_holds() {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert!(bytes.starts_with(b"PK"), "a workbook, not an error page");
 }
+
+#[tokio::test]
+async fn a_token_limited_to_some_datasets_sees_only_their_part_of_the_model() {
+    let site = site_with_model(false, 50, Some(&format!("{SALE_AND_ITEM}{OF_ITEM}")));
+    let bob = site.state.accounts.find("bob").unwrap().unwrap();
+    let only_sales = vec!["sales".to_string()];
+    let (_, limited) = site
+        .state
+        .accounts
+        .create_scoped_token(bob.id, "sales", Some(30), Some(&only_sales))
+        .unwrap();
+    let (_, open) = site.state.accounts.create_token(bob.id, "all").unwrap();
+    let seen = mcp_call(&site, &limited, "describe_model", json!({})).await;
+    let objects: Vec<&str> = seen["objects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(objects, ["Sale"], "{seen}");
+    assert_eq!(
+        seen["links"],
+        json!([]),
+        "a link to a dataset it cannot read is left out"
+    );
+    let whole = mcp_call(&site, &open, "describe_model", json!({})).await;
+    assert_eq!(whole["objects"].as_array().unwrap().len(), 2);
+    assert_eq!(whole["links"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn small_formula_and_page_details_behave_as_a_spreadsheet_user_expects() {
+    let site = site(false, 100);
+    let (ada, _) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    // A whole number joins to text without ".0"; a fraction keeps its digits.
+    let page = get(
+        &site,
+        "/datasets/sales?calc_name=t&calc=%22n%22+%26+order_id+%26+%22%2F%22+%26+amount",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(
+        page.contains("<td>n1/10.5</td>") && page.contains("<td>n2/20</td>"),
+        "{page}"
+    );
+    // A chart of a calculated column is not offered as a verified question.
+    let chart = get(
+        &site,
+        "/datasets/sales/chart?calc_name=d&calc=amount+*+2&agg=sum&measure=d&group=region",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(chart.contains("Sum of d") && !chart.contains("Save as a verified question"));
+    let plain = get(
+        &site,
+        "/datasets/sales/chart?agg=sum&measure=amount&group=region",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(plain.contains("Save as a verified question"));
+}

@@ -258,7 +258,12 @@ impl Parser<'_> {
         while self.peek() == Some(&Token::Op("&")) {
             self.next();
             let right = self.additive()?;
-            let text = |p: &Part| format!("coalesce(CAST({} AS VARCHAR), '')", p.sql);
+            // As in a spreadsheet, a whole number joins without a ".0".
+            // Each part is written once, so nesting cannot multiply the SQL.
+            let text = |p: &Part| match p.kind {
+                Kind::Number => format!("coalesce(regexp_replace(CAST({} AS VARCHAR), '\\.0$', ''), '')", p.sql),
+                _ => format!("coalesce(CAST({} AS VARCHAR), '')", p.sql),
+            };
             left = Part {
                 sql: format!("({} || {})", text(&left), text(&right)),
                 kind: Kind::Text,

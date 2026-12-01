@@ -898,6 +898,38 @@ pub async fn repeat_notes(state: &Arc<AppState>, dataset: &str) -> Vec<String> {
         .collect()
 }
 
+/// The model as `account` may read it: for a token limited to some
+/// datasets, only the objects of those datasets and the links, metrics and
+/// rules between them; for everyone else the whole model, which describes
+/// only configured datasets every account can read.
+pub fn describe_for(state: &AppState, account: &beam_accounts::Account) -> Value {
+    let Some(model) = state.model() else {
+        return describe(None);
+    };
+    if account.scope.is_none() {
+        return describe(Some(&model));
+    }
+    let readable: Vec<String> = crate::catalog::visible(state, account)
+        .into_iter()
+        .map(|e| e.set.name)
+        .collect();
+    let mut narrowed = model.as_ref().clone();
+    narrowed.objects.retain(|o| readable.contains(&o.dataset));
+    let kept = |name: &str| narrowed.objects.iter().any(|o| o.name == name);
+    let links: Vec<Link> = narrowed
+        .links
+        .iter()
+        .filter(|l| kept(&l.from) && kept(&l.to))
+        .cloned()
+        .collect();
+    let metrics: Vec<Metric> = narrowed.metrics.iter().filter(|m| kept(&m.object)).cloned().collect();
+    let rules: Vec<Rule> = narrowed.rules.iter().filter(|r| kept(&r.object)).cloned().collect();
+    narrowed.links = links;
+    narrowed.metrics = metrics;
+    narrowed.rules = rules;
+    describe(Some(&narrowed))
+}
+
 /// The model as an AI assistant reads it: names, words and links, marked
 /// as data.
 pub fn describe(model: Option<&Model>) -> Value {

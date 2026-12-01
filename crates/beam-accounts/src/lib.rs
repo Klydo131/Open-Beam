@@ -168,19 +168,45 @@ pub struct Cleaning {
 }
 
 impl Cleaning {
-    /// One `code<TAB>column` line per reading.
+    /// One `code<TAB>column` line per reading. A column's name comes from
+    /// the file and may hold a tab or a line break, so those (and the
+    /// backslash that escapes them) are written escaped.
     fn read_as_text(&self) -> String {
+        let escape = |name: &str| {
+            name.replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        };
         self.read_as
             .iter()
-            .map(|(column, code)| format!("{code}\t{column}"))
+            .map(|(column, code)| format!("{code}\t{}", escape(column)))
             .collect::<Vec<_>>()
             .join("\n")
     }
 
     fn read_as_from(text: &str) -> Vec<(String, String)> {
-        text.lines()
+        let unescape = |name: &str| {
+            let mut out = String::new();
+            let mut chars = name.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    out.push(c);
+                    continue;
+                }
+                match chars.next() {
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            }
+            out
+        };
+        text.split('\n')
             .filter_map(|line| line.split_once('\t'))
-            .map(|(code, column)| (column.to_string(), code.to_string()))
+            .map(|(code, column)| (unescape(column), code.to_string()))
             .collect()
     }
 }
@@ -2050,6 +2076,8 @@ mod tests {
             read_as: vec![
                 ("amount".into(), "number_point".into()),
                 ("paid on".into(), "date_day_first".into()),
+                // Names from a file's header may hold line breaks and tabs.
+                ("amt\nwith\tbreaks \\ and a backslash".into(), "number_comma".into()),
             ],
             strict_dates: true,
         };

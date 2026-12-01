@@ -31,18 +31,24 @@ fn snippet(id: &str, title: &str, what: &str, code: &str) -> Markup {
     }
 }
 
+/// The host of `base` without its port, as psql takes it: an IPv6
+/// address without its brackets (`http://[::1]:8787` is host `::1`).
+fn psql_host(base: &str) -> String {
+    let authority = base.split("://").nth(1).unwrap_or("127.0.0.1");
+    match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or("127.0.0.1"),
+        None => authority.split([':', '/']).next().unwrap_or("127.0.0.1"),
+    }
+    .to_string()
+}
+
 pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let signed = match require_signed_in(&state, &headers) {
         Ok(signed) => signed,
         Err(response) => return response,
     };
     let base = feed::base_url(&state, &headers);
-    let host = base
-        .split("://")
-        .nth(1)
-        .and_then(|rest| rest.split(':').next())
-        .unwrap_or("127.0.0.1")
-        .to_string();
+    let host = psql_host(&base);
     let dataset = catalog::visible(&state, &signed.session.account)
         .first()
         .map_or_else(|| "your_dataset".to_string(), |e| e.set.name.clone());
@@ -158,4 +164,21 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         }
     };
     page(StatusCode::OK, layout("Developers", Some(&signed), body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::psql_host;
+
+    #[test]
+    fn the_psql_host_drops_the_port_and_ipv6_brackets() {
+        for (base, host) in [
+            ("http://127.0.0.1:8787", "127.0.0.1"),
+            ("https://beam.example.org", "beam.example.org"),
+            ("http://[::1]:8787", "::1"),
+            ("https://beam.example.org/beam", "beam.example.org"),
+        ] {
+            assert_eq!(psql_host(base), host, "{base}");
+        }
+    }
 }
