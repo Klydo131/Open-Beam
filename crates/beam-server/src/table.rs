@@ -491,6 +491,15 @@ pub async fn dataset(
             button type="submit" { "Apply" }
             @if filtered { a.quiet.button href=(table_link(set, &clear, 1, view.sort.map(|c| (c, direction(view.descending))))) { "Clear" } }
         }
+        // Basic hides these controls, never their existence: people who
+        // start in a reduced interface know less of what the full one can
+        // do (Findlater & McGrenere, 2007), so each is named here.
+        @if !advanced {
+            p.hint.more-options {
+                "More filter conditions, choosing columns, and a live Excel or Power BI connection for this exact view are in Advanced mode: "
+                a href="/account#interface" { "switch in Settings" } "."
+            }
+        }
         @if advanced {
             details.panel.tools open[view.chosen_subset(set)] {
                 summary { "Columns" }

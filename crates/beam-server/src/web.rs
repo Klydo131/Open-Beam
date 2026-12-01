@@ -562,7 +562,7 @@ pub async fn account(State(state): App, Query(query): Query<HashMap<String, Stri
                 }
                 label.choice {
                     input type="radio" name="mode" value="advanced" checked[advanced];
-                    span { strong { "Advanced." } " Adds column choice, more filters, naming uploads, and ready-made connections for Excel and Power BI." }
+                    span { strong { "Advanced." } " Adds column choice, more filter conditions, and a live Excel or Power BI connection for the exact view on screen." }
                 }
                 button type="submit" { "Save" }
             }

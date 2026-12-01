@@ -1468,6 +1468,17 @@ async fn advanced_mode_adds_tools_without_adding_permissions() {
     );
     // The interface mode is a setting, not a label in the top bar.
     assert!(!get(&site, "/", Some(&bob)).await.body.contains(">Basic</a>"));
+    // Every control Advanced adds is named in Basic, with the way to it,
+    // so nobody is left not knowing it exists.
+    for (control, named) in [
+        ("starts with", "More filter conditions"),
+        ("Show these columns", "choosing columns"),
+        ("Power Query", "a live Excel or Power BI connection"),
+    ] {
+        assert!(!basic.body.contains(control), "{control} is Advanced only");
+        assert!(basic.body.contains(named), "Basic names {control}: {named}");
+    }
+    assert!(basic.body.contains("href=\"/account#interface\""));
 
     let switched = submit(&site, &bob, &csrf, "/account/mode", &[("mode", "advanced")]).await;
     assert_eq!(switched.location(), "/account?ok=mode");
@@ -1476,6 +1487,10 @@ async fn advanced_mode_adds_tools_without_adding_permissions() {
         advanced.body.contains("Power Query")
             && advanced.body.contains("starts with")
             && advanced.body.contains("Show these columns")
+    );
+    assert!(
+        !advanced.body.contains("more-options"),
+        "no pointer to what is already there"
     );
     assert!(advanced.body.contains(
         "<th><a href=\"/datasets/sales?sort=region&amp;dir=asc&amp;cols=region&amp;cols=amount\">region</a></th>"
