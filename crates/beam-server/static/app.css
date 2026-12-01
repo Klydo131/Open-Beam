@@ -80,6 +80,7 @@ dd { margin: 0; }
 label { display: block; margin: 0.9rem 0 0.3rem; font-weight: 500; }
 input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.45rem 0.6rem; max-width: 100%; }
 .narrow input { width: 100%; }
+.narrow input[type="checkbox"], .narrow input[type="radio"] { width: auto; }
 button { font: inherit; font-weight: 600; cursor: pointer; color: var(--primary-ink); background: var(--primary); border: 1px solid var(--primary); border-radius: 6px; padding: 0.45rem 0.9rem; }
 button:hover { filter: brightness(1.08); }
 .narrow form > button { margin-top: 1.25rem; width: 100%; }
@@ -116,6 +117,9 @@ td.null { color: var(--muted); }
 .arrow { color: var(--accent); }
 .status.on { color: var(--ok); }
 .status.off { color: var(--danger); }
+.status.alert { color: var(--danger); font-weight: 600; }
+.status.ok { color: var(--ok); }
+.tablewrap + form { margin-top: 1rem; }
 .pager { display: flex; align-items: center; gap: 1.25rem; margin-top: 0.9rem; color: var(--muted); }
 
 .tabs { display: flex; gap: 0.25rem; margin: 0 0 1rem; border-bottom: 1px solid var(--border); }

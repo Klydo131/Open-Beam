@@ -219,7 +219,6 @@ fn shown(value: Option<String>) -> String {
 /// metric's value, each rule's breaking rows, each object's key and each
 /// link's rows pointing nowhere, for everything added, changed or removed.
 pub async fn numbers(state: &Arc<AppState>, new: &Model) -> Vec<Compared> {
-    use crate::chart::format_number;
     let current = state.model();
     let empty = Model::default();
     let old = current.as_deref().unwrap_or(&empty);
@@ -227,32 +226,44 @@ pub async fn numbers(state: &Arc<AppState>, new: &Model) -> Vec<Compared> {
         model::measure(state, old, false).await,
         model::measure(state, new, false).await,
     );
+    compare(old, new, &was, &will)
+}
+
+/// [`numbers`] once the figures of both models are known.
+fn compare(old: &Model, new: &Model, was: &model::Checks, will: &model::Checks) -> Vec<Compared> {
+    use crate::chart::format_number;
+    let (was, will) = (was.clone(), will.clone());
     let mut out = Vec::new();
-    // Items under one name in either model whose figure or shape differs.
+    // Every name in either model, where it is in each, and whether it is
+    // written the same: an item written the same can still count something
+    // else, when an object it rests on changed, so its figures decide.
     fn pair<'a, T: std::fmt::Debug>(
         old: &'a [T],
         new: &'a [T],
         name: impl Fn(&T) -> &String,
-    ) -> Vec<(String, Option<usize>, Option<usize>)> {
+    ) -> Vec<(String, Option<usize>, Option<usize>, bool)> {
         let mut names: Vec<String> = old.iter().chain(new).map(|t| name(t).clone()).collect();
         names.sort();
         names.dedup();
         names
             .into_iter()
-            .filter_map(|n| {
+            .map(|n| {
                 let o = old.iter().position(|t| *name(t) == n);
                 let w = new.iter().position(|t| *name(t) == n);
                 let same = matches!((o, w), (Some(a), Some(b)) if format!("{:?}", old[a]) == format!("{:?}", new[b]));
-                (!same).then_some((n, o, w))
+                (n, o, w, same)
             })
             .collect()
     }
-    for (name, o, w) in pair(&old.metrics, &new.metrics, |m| &m.name) {
+    for (name, o, w, same) in pair(&old.metrics, &new.metrics, |m| &m.name) {
         let value = |checks: &model::Checks, i: Option<usize>| {
             i.and_then(|i| checks.metrics.get(i).copied().flatten())
                 .map(|[v]| format_number(v))
         };
         let (before, after) = (value(&was, o), value(&will, w));
+        if same && before == after {
+            continue;
+        }
         let meaning =
             matches!((o, w), (Some(a), Some(b)) if old.metrics[a].definition() != new.metrics[b].definition());
         out.push(Compared {
@@ -262,12 +273,15 @@ pub async fn numbers(state: &Arc<AppState>, new: &Model) -> Vec<Compared> {
             after: w.map_or("removed".into(), |_| shown(after)),
         });
     }
-    for (name, o, w) in pair(&old.rules, &new.rules, |r| &r.name) {
+    for (name, o, w, same) in pair(&old.rules, &new.rules, |r| &r.name) {
         let breaking = |checks: &model::Checks, i: Option<usize>| {
             i.and_then(|i| checks.rules.get(i).copied().flatten())
                 .map(|[_, b]| format!("{} breaking", format_number(b)))
         };
         let (before, after) = (breaking(&was, o), breaking(&will, w));
+        if same && before == after {
+            continue;
+        }
         let meaning = matches!((o, w), (Some(a), Some(b)) if old.rules[a].meaning() != new.rules[b].meaning());
         out.push(Compared {
             what: format!("Rule {name}"),
@@ -276,7 +290,7 @@ pub async fn numbers(state: &Arc<AppState>, new: &Model) -> Vec<Compared> {
             after: w.map_or("removed".into(), |_| shown(after)),
         });
     }
-    for (name, o, w) in pair(&old.objects, &new.objects, |o| &o.name) {
+    for (name, o, w, same) in pair(&old.objects, &new.objects, |o| &o.name) {
         let keys = |checks: &model::Checks, i: Option<usize>| {
             i.and_then(|i| checks.keys.get(i).copied().flatten())
                 .map(|[rows, distinct, empty]| {
@@ -288,25 +302,33 @@ pub async fn numbers(state: &Arc<AppState>, new: &Model) -> Vec<Compared> {
                     )
                 })
         };
+        let (before, after) = (keys(&was, o), keys(&will, w));
+        if same && before == after {
+            continue;
+        }
         let moved = matches!((o, w), (Some(a), Some(b)) if (&old.objects[a].dataset, &old.objects[a].key) != (&new.objects[b].dataset, &new.objects[b].key));
         out.push(Compared {
             what: format!("Object {name}"),
             new_meaning: moved,
-            before: o.map_or("not there".into(), |_| shown(keys(&was, o))),
-            after: w.map_or("removed".into(), |_| shown(keys(&will, w))),
+            before: o.map_or("not there".into(), |_| shown(before)),
+            after: w.map_or("removed".into(), |_| shown(after)),
         });
     }
-    for (name, o, w) in pair(&old.links, &new.links, |l| &l.name) {
+    for (name, o, w, same) in pair(&old.links, &new.links, |l| &l.name) {
         let orphans = |checks: &model::Checks, i: Option<usize>| {
             i.and_then(|i| checks.links.get(i).copied().flatten())
                 .map(|[_, nowhere]| format!("{} pointing to nothing", format_number(nowhere)))
         };
+        let (before, after) = (orphans(&was, o), orphans(&will, w));
+        if same && before == after {
+            continue;
+        }
         let moved = matches!((o, w), (Some(a), Some(b)) if old.links[a].forward() != new.links[b].forward());
         out.push(Compared {
             what: format!("Link {name}"),
-            new_meaning: moved,
-            before: o.map_or("not there".into(), |_| shown(orphans(&was, o))),
-            after: w.map_or("removed".into(), |_| shown(orphans(&will, w))),
+            new_meaning: moved || (o.is_some() && w.is_some() && before != after),
+            before: o.map_or("not there".into(), |_| shown(before)),
+            after: w.map_or("removed".into(), |_| shown(after)),
         });
     }
     out
@@ -661,5 +683,61 @@ pub async fn apply_route(State(state): App, headers: HeaderMap, Form(form): Form
             let body = plan_page(&signed, &form.text, &plan, &compared, Some(&error), &form.digest);
             page(StatusCode::CONFLICT, layout("Preview the change", Some(&signed), body))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_written_the_same_is_listed_when_its_numbers_move() {
+        let text = r#"
+[[object]]
+name = "Item"
+dataset = "items"
+key = "id"
+
+[[object]]
+name = "Sale"
+dataset = "sales"
+key = "order_id"
+
+[[link]]
+name = "sold_as"
+from = "Item"
+to = "Sale"
+column = "id"
+"#;
+        let set = |name: &str, columns: &[&str]| beam_odata::EntitySet {
+            name: name.into(),
+            key: columns[0].into(),
+            properties: columns
+                .iter()
+                .map(|c| beam_odata::Property {
+                    name: (*c).into(),
+                    edm: beam_odata::EdmType::Int64,
+                })
+                .collect(),
+        };
+        let sets = [set("items", &["id"]), set("sales", &["order_id", "other_id"])];
+        let old = model::parse(text, &sets).unwrap();
+        let new = model::parse(&text.replace("key = \"order_id\"", "key = \"other_id\""), &sets).unwrap();
+        let checks = |orphans: f64| model::Checks {
+            keys: vec![Some([120.0, 120.0, 0.0]), Some([4.0, 4.0, 0.0])],
+            links: vec![Some([120.0, orphans])],
+            ..Default::default()
+        };
+        let found = compare(&old, &new, &checks(116.0), &checks(120.0));
+        let link = found.iter().find(|c| c.what == "Link sold_as").expect("listed");
+        assert_eq!(
+            (link.before.as_str(), link.after.as_str()),
+            ("116 pointing to nothing", "120 pointing to nothing")
+        );
+        assert!(link.new_meaning);
+        // The object that changed its key is listed and flagged too.
+        assert!(found.iter().any(|c| c.what == "Object Sale" && c.new_meaning));
+        // When nothing moves, a link written the same is not listed.
+        assert!(compare(&old, &old, &checks(116.0), &checks(116.0)).is_empty());
     }
 }
