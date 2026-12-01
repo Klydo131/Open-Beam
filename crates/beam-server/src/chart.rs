@@ -264,6 +264,7 @@ pub async fn chart(
     );
     let mut points: Vec<(String, f64)> = Vec::new();
     let mut truncated = false;
+    let ran = planned.as_ref().ok().map(|s| feed::shown_query(&s.sql, &s.params));
     match planned {
         Ok(summary) => match feed::run(&state, summary.sql, &summary.params, 2).await {
             Ok(rows) => {
@@ -368,6 +369,7 @@ pub async fn chart(
                     tbody { @for (label, value) in &points { tr { td { (label) } td.num { (format_number(*value)) } } } }
                 }
             }
+            @if let Some(ran) = &ran { (ran) }
             @if curator && problem.is_none() {
                 (crate::curate::save_question_form(set, &signed.session.csrf, &current, &title))
             }

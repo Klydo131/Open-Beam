@@ -291,6 +291,7 @@ pub async fn summary(
         get("filter"),
         LIMIT,
     )?;
+    let query = planned.sql.clone();
     let mut found = feed::run(state, planned.sql, &planned.params, 2).await?;
     let truncated = found.len() as u64 > LIMIT;
     found.truncate(LIMIT as usize);
@@ -298,7 +299,53 @@ pub async fn summary(
         .into_iter()
         .map(|row| json!({ "label": row[0], "value": row[1] }))
         .collect();
-    Ok(json!({ "groups": groups, "truncated": truncated }))
+    let rows = rows_counted(state, &entry.set, get("filter")).await?;
+    Ok(json!({
+        "groups": groups,
+        "truncated": truncated,
+        "rows_counted": rows,
+        "worked_out_as": worked_out(pairs, rows),
+        "query": query,
+    }))
+}
+
+/// How many rows an answer was worked out from: a fact anyone can check
+/// against the table, rather than a badge to trust (Bansal et al., 2021).
+pub async fn rows_counted(
+    state: &Arc<AppState>,
+    set: &beam_odata::EntitySet,
+    filter: Option<&str>,
+) -> Result<f64, ApiError> {
+    let planned = beam_odata::plan_total(set, None, Aggregate::Count, filter)?;
+    let found = feed::run(state, planned.sql, &planned.params, 1).await?;
+    Ok(found.first().and_then(|r| r[0].as_f64()).unwrap_or(0.0))
+}
+
+/// An answer's recipe in words: "Sum of amount by region, from 2 rows
+/// where region eq 'EU'".
+pub fn worked_out(pairs: &[(String, String)], rows: f64) -> String {
+    let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    let measure = get("measure").unwrap_or("?");
+    let what = match get("aggregate").unwrap_or("count") {
+        "sum" => format!("Sum of {measure}"),
+        "avg" => format!("Average of {measure}"),
+        "min" => format!("Smallest {measure}"),
+        "max" => format!("Largest {measure}"),
+        _ => "Count of rows".to_string(),
+    };
+    let mut text = what;
+    if let Some(group) = get("group") {
+        text.push_str(&format!(" by {group}"));
+        if let Some(bucket) = get("bucket") {
+            text.push_str(&format!(" ({bucket})"));
+        }
+    }
+    let rows = crate::chart::format_number(rows);
+    text.push_str(&format!(", from {rows} {}", if rows == "1" { "row" } else { "rows" }));
+    if let Some(filter) = get("filter") {
+        text.push_str(&format!(" where {filter}"));
+    }
+    text
 }
 
 // ------------------------------------------------------------------ routes

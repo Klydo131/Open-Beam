@@ -34,7 +34,9 @@ type App = State<Arc<AppState>>;
 /// A question's chart from current data: its points, whether it reads best
 /// as a line, and whether points past the Chart view's limit were left out;
 /// or why it cannot be drawn now.
-type Drawn = Result<(Vec<(String, f64)>, bool, bool), String>;
+/// The points, whether to draw a line, whether groups were left out, and
+/// how the answer was worked out, in words.
+type Drawn = Result<(Vec<(String, f64)>, bool, bool, String), String>;
 
 /// A question's chart, from current data: its points, and whether it reads
 /// best as a line.
@@ -63,7 +65,8 @@ async fn drawn(
     let limit = crate::chart::point_limit(ordered);
     let cut = points.len() > limit;
     points.truncate(limit);
-    Ok((points, line, cut))
+    let facts = answer["worked_out_as"].as_str().unwrap_or_default().to_string();
+    Ok((points, line, cut, facts))
 }
 
 fn chart(points: &[(String, f64)], line: bool, title: &str) -> Markup {
@@ -139,7 +142,7 @@ pub async fn deck(State(state): App, Path(name): Path<String>, headers: HeaderMa
                                 @for (index, (question, result)) in slides.iter().enumerate() {
                                     a.overview-card href={ "#slide-" (index + 3) } {
                                         span { (question.question) }
-                                        @if let Ok((points, line, _)) = result {
+                                        @if let Ok((points, line, _, _)) = result {
                                             @if !points.is_empty() { (chart(points, *line, &question.question)) }
                                         }
                                     }
@@ -153,18 +156,19 @@ pub async fn deck(State(state): App, Path(name): Path<String>, headers: HeaderMa
                         section.slide id={ "slide-" (number) } {
                             h2 { (question.question) }
                             @match result {
-                                Ok((points, line, cut)) if !points.is_empty() => {
+                                Ok((points, line, cut, _)) if !points.is_empty() => {
                                     div.slide-chart { (chart(points, *line, &question.question)) }
                                     @if *cut { p.slide-meta { "The first " (points.len()) " groups are shown, as on the Chart view." } }
                                 }
                                 Ok(_) => p.empty { "No rows match this question now." },
                                 Err(why) => p.notice.error { "This question no longer fits the data: " (why) },
                             }
+                            @if let Ok((_, _, _, facts)) = result { p.slide-meta { (facts) "." } }
                             p.slide-meta {
                                 "Verified by " (question.approved_by.as_deref().unwrap_or("someone no longer here"))
                                 " on " (question.approved_at.get(..10).unwrap_or(&question.approved_at))
                                 " · dataset " (set.name)
-                                @if matches!(result, Ok((points, _, _)) if !points.is_empty()) {
+                                @if matches!(result, Ok((points, _, _, _)) if !points.is_empty()) {
                                     " · " a href={ (base) "/present/" (question.id) ".svg" } download { "Download for PowerPoint" }
                                 }
                             }
@@ -249,7 +253,7 @@ pub async fn svg(State(state): App, Path((name, file)): Path<(String, String)>, 
         );
     };
     let (points, line) = match drawn(&state, account, set, &question).await {
-        Ok((points, line, _)) if !points.is_empty() => (points, line),
+        Ok((points, line, _, _)) if !points.is_empty() => (points, line),
         _ => {
             return message_page(
                 StatusCode::CONFLICT,
@@ -314,7 +318,9 @@ fn workbook_bytes(dataset: &str, slides: &[(&Question, Drawn)]) -> Result<Vec<u8
         );
         sheet.write_string(1, 0, verified)?;
         match result {
-            Ok((points, line, cut)) if !points.is_empty() => {
+            Ok((points, line, cut, facts)) if !points.is_empty() => {
+                // People's filters are written as text, never as a formula.
+                sheet.write_string(2, 0, format!("{facts}. Dataset {dataset}."))?;
                 let last = 3 + points.len() as u32;
                 for (offset, (label, value)) in points.iter().enumerate() {
                     sheet.write_string(4 + offset as u32, 0, fits_a_cell(label))?;
@@ -421,7 +427,7 @@ mod tests {
             approved_at: "2026-11-25 00:00:00".into(),
         };
         let long = "x".repeat(40_000);
-        let slides = [(&question, Ok((vec![(long, 1.0)], false, false)))];
+        let slides = [(&question, Ok((vec![(long, 1.0)], false, false, String::new())))];
         assert!(workbook_bytes("d", &slides).is_ok());
         assert_eq!(fits_a_cell(&"y".repeat(40_000)).chars().count(), 32_767);
         assert_eq!(fits_a_cell("short"), "short");

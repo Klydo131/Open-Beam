@@ -388,10 +388,12 @@ pub async fn dataset(
     options.push(("$count".into(), "true".into()));
 
     let mut rows = Vec::new();
+    let mut ran = None;
     let mut total = 0;
     let failed = "That filter could not be applied. Check the value and try again.";
     match beam_odata::plan(set, &options, PAGE_ROWS) {
         Ok(plan) => {
+            ran = Some(feed::shown_query(&plan.rows_sql, &plan.rows_params));
             let width = plan.columns.len();
             let counted = match &plan.count_sql {
                 Some(sql) => feed::run(&state, sql.clone(), &plan.count_params, 1).await,
@@ -543,6 +545,7 @@ pub async fn dataset(
             @if page_number > 1 { a href=(table_link(set, &query, page_number - 1, None)) { "Previous" } }
             @if has_next { a href=(table_link(set, &query, page_number + 1, None)) { "Next" } }
         }
+        @if let Some(ran) = &ran { (ran) }
         (crate::learn::spot("excel", "copy the Power BI address below into Get Data, OData feed."))
         section.panel.elsewhere {
             h2 { "Use this data somewhere else" }

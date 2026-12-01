@@ -345,3 +345,5 @@ details.model-card p, details.model-card ul { margin: 0.4rem 0; }
 details.examples > summary { margin-top: 0.4rem; font-weight: 400; font-size: 0.9em; }
 details.examples table { font-size: 0.85em; margin-top: 0.3rem; }
 details.examples ul { margin: 0.3rem 0; padding-left: 1.1rem; font-size: 0.9em; font-weight: 400; }
+details.query { margin: 0.8rem 0; max-width: 60rem; }
+details.query pre { margin: 0.4rem 0; padding: 0.6rem 0.8rem; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font-size: 0.82em; white-space: pre-wrap; overflow-wrap: anywhere; }

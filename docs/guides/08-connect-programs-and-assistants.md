@@ -136,3 +136,15 @@ Every query, from any of these connections and from the browser, stops after
 ```toml
 query_timeout_seconds = 60
 ```
+
+## Checking an answer
+
+Every metric answer (`get_metric`) and every summary carries the facts it
+was worked out from, so a person can check it rather than trust it:
+the definition, the filter, how many rows it counted (`rows_counted`), the
+dataset, the model version (`model_version`, also shown on the Model
+page) and the query that ran (`query`). Table and chart pages have
+**Show the query**, the statement exactly as it ran with its values;
+slides say how each answer was worked out, and the Excel copy of a deck
+writes the same line above each table.
+

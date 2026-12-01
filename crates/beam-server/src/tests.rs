@@ -3967,6 +3967,27 @@ async fn metrics_give_everyone_the_same_number_by_their_definition() {
         json!([{ "label": "EU", "value": 40.75 }]),
         "{by_region}"
     );
+    // Every answer carries facts anyone can check, not a badge to trust.
+    let described = mcp_call(&site, &token, "describe_model", json!({})).await;
+    let version = described["version"].as_str().unwrap().to_string();
+    assert_eq!(version.len(), 12);
+    assert_eq!(
+        (
+            total["dataset"].clone(),
+            total["rows_counted"].clone(),
+            total["filter"].clone(),
+            total["model_version"].clone()
+        ),
+        (json!("sales"), json!(4.0), Value::Null, json!(version))
+    );
+    assert!(total["query"].as_str().unwrap().contains("FROM \"sales\""), "{total}");
+    assert_eq!(by_region["rows_counted"], json!(2.0));
+    assert_eq!(by_region["filter"], "region eq 'EU'");
+    assert_eq!(
+        by_region["worked_out_as"],
+        "Sum of amount by region, from 2 rows where region eq 'EU'"
+    );
+    assert!(page.body.contains(&format!("<code>{version}</code>")));
     let counted = mcp_call(&site, &token, "get_metric", json!({ "name": "sales_count" })).await;
     assert_eq!(counted["value"], json!(4.0));
     // Unknown metrics are refused, not guessed.
@@ -4830,6 +4851,11 @@ async fn verified_questions_present_as_slides_and_charts_download_for_powerpoint
         "title and one question"
     );
     assert!(deck.body.contains("Sales by region") && deck.body.contains("Verified by ada"));
+    assert!(
+        deck.body.contains("Sum of amount by region, from 4 rows."),
+        "{}",
+        deck.body
+    );
     let svg_link = "/datasets/sales/present/1.svg";
     assert!(deck.body.contains(svg_link), "{}", deck.body);
 
@@ -5133,4 +5159,38 @@ async fn a_token_limited_to_one_dataset_reads_only_it_every_way_in_until_it_expi
         .expires_at
         .is_some());
     // Expiry itself is checked where tokens are looked up, in beam-accounts.
+}
+
+#[tokio::test]
+async fn the_query_shown_is_the_one_that_ran() {
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let page = get(&site, "/datasets/sales?column=region&op=eq&value=US", Some(&bob)).await;
+    assert!(page.body.contains("Show the query") && page.body.contains("Values, in order: 'US'"));
+    // Run exactly the statement on the page, with its value: it returns
+    // the rows the page shows.
+    let start = page.body.find("<pre><code>").unwrap() + "<pre><code>".len();
+    let end = start + page.body[start..].find("</code></pre>").unwrap();
+    let sql = page.body[start..end]
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let width = sql.matches(" AS ").count().max(1);
+    let rows = crate::feed::run(&site.state, sql, &[beam_odata::Literal::Text("US".into())], width)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "only order 2 is in the US");
+    let chart = get(
+        &site,
+        "/datasets/sales/chart?agg=sum&measure=amount&group=region",
+        Some(&bob),
+    )
+    .await;
+    assert!(
+        chart.body.contains("Show the query") && chart.body.contains("sum("),
+        "{}",
+        chart.body
+    );
 }

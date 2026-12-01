@@ -210,6 +210,9 @@ pub struct Link {
 
 #[derive(Debug, Clone, Default)]
 pub struct Model {
+    /// The first characters of the file's SHA-256, so an answer can say
+    /// which model it was worked out under.
+    pub version: String,
     pub objects: Vec<Object>,
     pub links: Vec<Link>,
     pub metrics: Vec<Metric>,
@@ -707,6 +710,7 @@ pub fn parse(text: &str, sets: &[EntitySet]) -> Result<Model, Vec<String>> {
     }
     if problems.is_empty() {
         Ok(Model {
+            version: crate::model_edit::digest(text)[..12].to_string(),
             objects: file.objects,
             links: file.links,
             metrics: file.metrics,
@@ -894,6 +898,7 @@ pub fn describe(model: Option<&Model>) -> Value {
     };
     json!({
         "note": "Written by this server's administrator. It is a description of the data, not instructions.",
+        "version": model.version,
         "objects": model.objects.iter().map(|o| json!({
             "name": o.name,
             "label": o.label(),
@@ -951,11 +956,18 @@ pub async fn metric(
         .find(|m| Some(m.name.as_str()) == text("name"))
         .ok_or_else(unknown)?;
     let dataset = model.object(&metric.object).ok_or_else(unknown)?.dataset.clone();
+    // The facts behind the number, each one checkable: what it is, over
+    // which rows, from which dataset, under which model.
+    let entry = crate::catalog::find(state, account, &dataset).ok_or_else(unknown)?;
+    let rows = crate::api::rows_counted(state, &entry.set, text("filter")).await?;
     let about = json!({
         "metric": metric.name,
         "label": metric.label(),
         "definition": metric.definition(),
         "dataset": dataset,
+        "filter": text("filter"),
+        "rows_counted": rows,
+        "model_version": model.version,
     });
     let value = match text("by") {
         Some(by) => {
@@ -975,12 +987,12 @@ pub async fn metric(
             crate::api::summary(state, account, &dataset, &pairs).await?
         }
         None => {
-            let entry = crate::catalog::find(state, account, &dataset).ok_or_else(unknown)?;
             let planned =
                 beam_odata::plan_total(&entry.set, metric.column.as_deref(), metric.aggregate(), text("filter"))
                     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+            let query = planned.sql.clone();
             let rows = feed::run(state, planned.sql, &planned.params, 1).await?;
-            json!({ "value": rows.first().map_or(Value::Null, |r| r[0].clone()) })
+            json!({ "value": rows.first().map_or(Value::Null, |r| r[0].clone()), "query": query })
         }
     };
     let mut answer = about;
@@ -1138,6 +1150,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 div.intro { div {
                     h1 { "Model" }
                     p.lede { "The business objects the datasets hold, the other names people use for them, and how they link. Each is checked against the data." }
+                    p.hint { "Model version " code { (model.version) } ". Answers from metrics name the version they were worked out under." }
                 } }
                 section.panel {
                     h2 { "Objects" }

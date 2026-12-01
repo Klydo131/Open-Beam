@@ -114,6 +114,30 @@ pub const BUSY: &str = "Open Beam is busy with other queries. Try again in a mom
 
 pub const TOO_LONG: &str = "That query took too long. Narrow it with a filter, choose fewer columns, or ask an administrator to raise the time limit.";
 
+/// The query that ran, for people to check: the statement exactly as sent
+/// to the engine, and the values that filled its `?` marks, in order.
+/// Labelled as a check, not a lesson: no evidence shows that seeing SQL
+/// teaches it, only that it helps people verify an answer.
+pub fn shown_query(sql: &str, params: &[Literal]) -> maud::Markup {
+    let value = |literal: &Literal| match literal {
+        Literal::Null => "empty".to_string(),
+        Literal::Bool(b) => b.to_string(),
+        Literal::Int(n) => n.to_string(),
+        Literal::Float(x) => x.to_string(),
+        Literal::Text(t) => format!("'{}'", t.replace('\'', "''")),
+    };
+    maud::html! {
+        details.query {
+            summary { "Show the query" }
+            p.hint { "Exactly what ran for what is shown here." }
+            pre { code { (sql) } }
+            @if !params.is_empty() {
+                p.hint { "Values, in order: " (params.iter().map(value).collect::<Vec<_>>().join(", ")) }
+            }
+        }
+    }
+}
+
 pub async fn run(
     state: &Arc<AppState>,
     sql: String,
