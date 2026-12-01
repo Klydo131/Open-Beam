@@ -12,7 +12,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
+pub mod read_as;
 mod runtime;
+pub use read_as::{ReadAs, Suggestion};
 use runtime::{parse_size, Gate, Metrics};
 pub use runtime::{Limits, Outcome, SlowQuery, Stats, LATENCY_BUCKETS_MS};
 
@@ -94,8 +96,14 @@ pub enum Source {
 }
 
 /// Clean-up applied when an uploaded dataset is read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cleaning {
+    /// Text columns read as the numbers or dates they spell.
+    pub read_as: Vec<(String, ReadAs)>,
+    /// Dates not written year first (2024-04-03) stay text until the owner
+    /// says which order they are in. Off for uploads saved before this
+    /// existed, so their columns do not change under anyone.
+    pub strict_dates: bool,
     /// Leave out rows in which every cell is empty.
     pub drop_empty_rows: bool,
     /// Keep one copy of rows that are identical in every column.
@@ -349,6 +357,7 @@ impl Engine {
         cleaning: Cleaning,
     ) -> Result<Dataset, EngineError> {
         let (path, base) = self.upload_source(name, file, format)?;
+        let file_path = path.clone();
         let _adding = self.adding.lock().unwrap_or_else(|e| e.into_inner());
         let taken = || {
             self.datasets
@@ -370,7 +379,12 @@ impl Engine {
         };
         // The slow part: the whole file is read to choose column types.
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
-        let created = positioned_source(&conn, &base, cleaning)
+        let base = if cleaning.strict_dates {
+            Self::strict_dates(&conn, &file_path, &base, format)?
+        } else {
+            base
+        };
+        let created = positioned_source(&conn, &base, cleaning.clone())
             .and_then(|source| create_view(&conn, &spec, &source))
             .and_then(|dataset| {
                 conn.execute_batch(&format!("SELECT * FROM {} LIMIT 0", quote_ident(name)))?;
@@ -440,12 +454,77 @@ impl Engine {
         Ok((path, source))
     }
 
+    /// `base` for a CSV, with every date column the reader chose from
+    /// values not written year first kept as text: the reader picks one
+    /// day/month order for the whole file, from whichever column happens to
+    /// settle it, and would apply it silently to columns that cannot tell.
+    fn strict_dates(conn: &Connection, path: &Path, base: &str, format: Format) -> Result<String, EngineError> {
+        if format != Format::Csv {
+            return Ok(base.to_string());
+        }
+        let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
+        let dated: Vec<String> = describe
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|(_, ty)| ty == "DATE" || ty.starts_with("TIMESTAMP"))
+            .map(|(name, _)| name)
+            .collect();
+        if dated.is_empty() {
+            return Ok(base.to_string());
+        }
+        let path_text = quote_literal(&path.to_string_lossy());
+        let raw = format!("read_csv({path_text}, sample_size = -1, all_varchar = true)");
+        let checks: Vec<String> = dated
+            .iter()
+            .map(|c| {
+                let c = quote_ident(c);
+                format!("count(*) FILTER (WHERE {c} IS NOT NULL AND NOT regexp_full_match(trim({c}), '\\d{{4}}-\\d{{1,2}}-\\d{{1,2}}([ T].*)?'))")
+            })
+            .collect();
+        let mut statement = conn.prepare(&format!("SELECT {} FROM {raw}", checks.join(", ")))?;
+        let counts: Vec<i64> =
+            statement.query_row([], |row| (0..dated.len()).map(|i| row.get::<_, i64>(i)).collect())?;
+        let text: Vec<String> = dated
+            .iter()
+            .zip(counts)
+            .filter(|(_, n)| *n > 0)
+            .map(|(name, _)| format!("{}: 'VARCHAR'", quote_literal(name)))
+            .collect();
+        if text.is_empty() {
+            return Ok(base.to_string());
+        }
+        Ok(format!(
+            "read_csv({path_text}, sample_size = -1, types = {{{}}})",
+            text.join(", ")
+        ))
+    }
+
     /// Reads a file from the upload directory without making it a dataset:
     /// its columns, its first `limit` rows as text, and the problems a person
     /// should know about before saving it.
+    /// Readings worth offering for the text columns of an uploaded file,
+    /// worked out over every row. See [`read_as`].
+    pub fn read_as_suggestions(&self, file: &str, format: Format) -> Result<Vec<Suggestion>, EngineError> {
+        let (path, base) = self.upload_source("preview", file, format)?;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
+        let base = Self::strict_dates(&conn, &path, &base, format)?;
+        let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
+        let columns: Vec<(String, bool)> = describe
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)? == "VARCHAR"))
+            })?
+            .collect::<Result<_, _>>()?;
+        if columns.len() > MAX_UPLOAD_COLUMNS {
+            return Err(EngineError::TooWide);
+        }
+        read_as::suggest(&conn, &base, &columns)
+    }
+
     pub fn preview(&self, file: &str, format: Format, limit: usize) -> Result<Preview, EngineError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (path, base) = self.upload_source("preview", file, format)?;
+        let file_path = path.clone();
         let name = format!("__preview_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let spec = DatasetSpec {
             name: name.clone(),
@@ -458,6 +537,9 @@ impl Engine {
         // On a connection of its own, so reading the file holds no one up.
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
         let dataset = {
+            // As a new upload will be read: dates whose order is not known
+            // stay text, to be read once the owner says which.
+            let base = Self::strict_dates(&conn, &file_path, &base, format)?;
             let source = positioned_source(&conn, &base, Cleaning::default())?;
             create_view(&conn, &spec, &source)?
         };
@@ -1128,9 +1210,29 @@ fn limited<T>(
 /// `drop_empty_rows`, so the rows removed are exactly the ones counted.
 fn positioned_source(conn: &Connection, base: &str, cleaning: Cleaning) -> Result<String, EngineError> {
     let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
-    let names: Vec<String> = describe
-        .query_map([], |row| row.get::<_, String>(0))?
+    let described: Vec<(String, String)> = describe
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<Result<_, _>>()?;
+    let names: Vec<String> = described.iter().map(|(n, _)| n.clone()).collect();
+    // Readings apply to text columns only; one that names anything else is
+    // refused rather than quietly ignored.
+    let base = if cleaning.read_as.is_empty() {
+        base.to_string()
+    } else {
+        let mut replaced = Vec::new();
+        for (column, read_as) in &cleaning.read_as {
+            let text = described.iter().any(|(n, ty)| n == column && ty == "VARCHAR");
+            if !text {
+                return Err(EngineError::InvalidQuery {
+                    dataset: column.clone(),
+                    reason: format!("{column} is not a text column that can be read as {}", read_as.code()),
+                });
+            }
+            replaced.push(format!("{} AS {}", read_as.expression(column), quote_ident(column)));
+        }
+        format!("(SELECT * REPLACE ({}) FROM {base}) AS read_as", replaced.join(", "))
+    };
+    let base = base.as_str();
     if names.len() > MAX_UPLOAD_COLUMNS {
         return Err(EngineError::TooWide);
     }
@@ -1585,6 +1687,103 @@ mod tests {
     }
 
     #[test]
+    fn text_columns_are_offered_the_readings_their_values_fit_and_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = dir.path().join("uploads");
+        let engine = Engine::open_with_uploads(&[], Some(&uploads)).unwrap();
+        fs::write(
+            uploads.join("r.csv"),
+            "amount,pct,day_first,either,zip,eu,note,code\n\
+             \"$1,234.50\",12.5%,13/04/2024,03/04/2024,00123,\"1.234,50\",x,\"01,234\"\n\
+             (20.00),5%,01/02/2024,05/06/2024,09876,\"12,00\",y,\"02,000\"\n\
+             \"$-3\",100%,31/12/2024,07/08/2024,00042,\"0,5\",z,\"00,123\"\n",
+        )
+        .unwrap();
+        let found = engine.read_as_suggestions("r.csv", Format::Csv).unwrap();
+        let offered =
+            |column: &str| -> Vec<ReadAs> { found.iter().filter(|s| s.column == column).map(|s| s.read_as).collect() };
+        assert_eq!(offered("amount"), [ReadAs::NumberPoint]);
+        assert_eq!(offered("pct"), [ReadAs::PercentPoint]);
+        // 13/04 cannot be month first: only one order is offered.
+        assert_eq!(offered("day_first"), [ReadAs::DateDayFirst]);
+        // Values that fit both orders: the person must say which.
+        assert_eq!(offered("either"), [ReadAs::DateDayFirst, ReadAs::DateMonthFirst]);
+        // Codes with leading zeros are never numbers.
+        assert!(offered("zip").is_empty());
+        // Even written with group marks, a code with a leading zero is a code.
+        assert!(offered("code").is_empty(), "{:?}", offered("code"));
+        assert_eq!(offered("eu"), [ReadAs::NumberComma]);
+        assert!(offered("note").is_empty());
+        let amount = found.iter().find(|s| s.column == "amount").unwrap();
+        assert_eq!((amount.converted, amount.left_empty), (3, 0));
+        assert_eq!(amount.example, Some(("$1,234.50".into(), "1234.5".into())));
+
+        // Read that way, the values are numbers and dates; the file is unchanged.
+        let cleaning = Cleaning {
+            read_as: vec![
+                ("amount".into(), ReadAs::NumberPoint),
+                ("pct".into(), ReadAs::PercentPoint),
+                ("either".into(), ReadAs::DateMonthFirst),
+                ("eu".into(), ReadAs::NumberComma),
+            ],
+            strict_dates: true,
+            ..Default::default()
+        };
+        engine
+            .add_upload_cleaned("read", "r.csv", Format::Csv, cleaning)
+            .unwrap();
+        let rows = engine
+            .query(
+                "SELECT amount, pct, CAST(either AS VARCHAR), eu, zip FROM read ORDER BY _row",
+                &[],
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0],
+            vec![
+                json!(1234.5),
+                json!(0.125),
+                json!("2024-03-04"),
+                json!(1234.5),
+                json!("00123")
+            ]
+        );
+        assert_eq!(rows[1][0], json!(-20.0), "accounting brackets are negative");
+        assert_eq!(rows[2][0], json!(-3.0));
+        assert_eq!(rows[2][1], json!(1.0));
+        // Saved before strict dates, the reader's own guess stands, as it
+        // always did: "03/04/2024" taken as 3 April from another column.
+        engine.add_upload("old", "r.csv", Format::Csv).unwrap();
+        assert_eq!(
+            engine
+                .query("SELECT CAST(either AS VARCHAR) FROM old ORDER BY _row", &[], 1)
+                .unwrap()[0][0],
+            json!("2024-04-03")
+        );
+        // New uploads keep such dates as text until the order is chosen.
+        let strict = Cleaning {
+            strict_dates: true,
+            ..Default::default()
+        };
+        engine
+            .add_upload_cleaned("strict", "r.csv", Format::Csv, strict)
+            .unwrap();
+        assert_eq!(
+            engine
+                .query("SELECT typeof(either), typeof(day_first) FROM strict LIMIT 1", &[], 2)
+                .unwrap()[0],
+            vec![json!("VARCHAR"), json!("VARCHAR")]
+        );
+        // A reading for a column that is not text is refused, not ignored.
+        let wrong = Cleaning {
+            read_as: vec![("missing".into(), ReadAs::NumberPoint)],
+            ..Default::default()
+        };
+        assert!(engine.add_upload_cleaned("wrong", "r.csv", Format::Csv, wrong).is_err());
+    }
+
+    #[test]
     fn previews_report_problems_and_cleaning_applies_on_read() {
         let dir = tempfile::tempdir().unwrap();
         let uploads = dir.path().join("uploads");
@@ -1616,6 +1815,7 @@ mod tests {
         let cleaned = Cleaning {
             drop_empty_rows: true,
             drop_duplicate_rows: true,
+            ..Default::default()
         };
         engine
             .add_upload_cleaned("members", "p1.csv", Format::Csv, cleaned)
@@ -1630,6 +1830,7 @@ mod tests {
                 Cleaning {
                     drop_empty_rows: true,
                     drop_duplicate_rows: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -1680,6 +1881,7 @@ mod tests {
             Cleaning {
                 drop_empty_rows: false,
                 drop_duplicate_rows: true,
+                ..Default::default()
             },
         );
         assert_eq!(repeats_only.len(), 6, "9 rows minus exactly the 3 repeats reported");
@@ -1695,6 +1897,7 @@ mod tests {
             Cleaning {
                 drop_empty_rows: true,
                 drop_duplicate_rows: true,
+                ..Default::default()
             },
         );
         assert_eq!(ids(both), vec![json!("1"), json!("2"), json!("3"), json!("4")]);
@@ -1703,6 +1906,7 @@ mod tests {
             Cleaning {
                 drop_empty_rows: true,
                 drop_duplicate_rows: false,
+                ..Default::default()
             },
         );
         assert_eq!(empty_only.len(), 7);
@@ -1728,6 +1932,7 @@ mod tests {
                 Cleaning {
                     drop_empty_rows: false,
                     drop_duplicate_rows: true,
+                    ..Default::default()
                 },
             )
             .unwrap();

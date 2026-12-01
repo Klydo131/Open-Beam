@@ -155,12 +155,34 @@ impl Account {
 
 /// Clean-up applied when a dataset is read. The stored file is never
 /// changed, so what was removed can always be seen again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cleaning {
     /// Leave out rows in which every cell is empty.
     pub drop_empty_rows: bool,
     /// Keep one copy of rows that are identical in every column.
     pub drop_duplicate_rows: bool,
+    /// Text columns read as numbers or dates: `(column, reading code)`.
+    pub read_as: Vec<(String, String)>,
+    /// Dates not written year first stay text until their order is chosen.
+    pub strict_dates: bool,
+}
+
+impl Cleaning {
+    /// One `code<TAB>column` line per reading.
+    fn read_as_text(&self) -> String {
+        self.read_as
+            .iter()
+            .map(|(column, code)| format!("{code}\t{column}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn read_as_from(text: &str) -> Vec<(String, String)> {
+        text.lines()
+            .filter_map(|line| line.split_once('\t'))
+            .map(|(code, column)| (column.to_string(), code.to_string()))
+            .collect()
+    }
 }
 
 /// A dataset a person added through the web interface.
@@ -216,7 +238,8 @@ pub const TOKEN_PREFIX: &str = "obt_";
 /// Most tokens one account may hold.
 pub const MAX_TOKENS: i64 = 20;
 
-const UPLOAD_COLUMNS: &str = "id, name, owner_id, file, created_at, drop_empty_rows, drop_duplicate_rows";
+const UPLOAD_COLUMNS: &str =
+    "id, name, owner_id, file, created_at, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates";
 const DRAFT_COLUMNS: &str = "id, owner_id, file, original_name, created_at";
 
 pub const MAX_PROFILE_CHARS: usize = 64;
@@ -381,6 +404,8 @@ impl Store {
             ),
             ("uploads", "drop_empty_rows", "INTEGER NOT NULL DEFAULT 0"),
             ("uploads", "drop_duplicate_rows", "INTEGER NOT NULL DEFAULT 0"),
+            ("uploads", "read_as", "TEXT NOT NULL DEFAULT ''"),
+            ("uploads", "strict_dates", "INTEGER NOT NULL DEFAULT 0"),
             ("api_tokens", "expires_at", "TEXT"),
             ("api_tokens", "datasets", "TEXT"),
         ] {
@@ -897,8 +922,17 @@ impl Store {
             .optional()?;
         let (owner, file) = found.ok_or(AccountError::UploadNotFound)?;
         let inserted = transaction.execute(
-            "INSERT INTO uploads (name, owner_id, file, drop_empty_rows, drop_duplicate_rows) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![name, owner, file, cleaning.drop_empty_rows, cleaning.drop_duplicate_rows],
+            "INSERT INTO uploads (name, owner_id, file, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                name,
+                owner,
+                file,
+                cleaning.drop_empty_rows,
+                cleaning.drop_duplicate_rows,
+                cleaning.read_as_text(),
+                cleaning.strict_dates
+            ],
         );
         match inserted {
             Ok(_) => {}
@@ -1077,6 +1111,8 @@ fn read_upload(row: &Row<'_>) -> rusqlite::Result<Upload> {
         cleaning: Cleaning {
             drop_empty_rows: row.get(5)?,
             drop_duplicate_rows: row.get(6)?,
+            read_as: Cleaning::read_as_from(&row.get::<_, String>(7)?),
+            strict_dates: row.get(8)?,
         },
     })
 }
@@ -2011,9 +2047,14 @@ mod tests {
         let cleaning = Cleaning {
             drop_empty_rows: true,
             drop_duplicate_rows: false,
+            read_as: vec![
+                ("amount".into(), "number_point".into()),
+                ("paid on".into(), "date_day_first".into()),
+            ],
+            strict_dates: true,
         };
         assert!(matches!(
-            store.save_draft(draft.id, "BUDGET", cleaning),
+            store.save_draft(draft.id, "BUDGET", cleaning.clone()),
             Err(AccountError::NameTaken)
         ));
         assert_eq!(
@@ -2022,12 +2063,15 @@ mod tests {
             "a failed save keeps the draft"
         );
 
-        let saved = store.save_draft(draft.id, "budget_2", cleaning).unwrap();
-        assert_eq!((saved.file.as_str(), saved.cleaning), ("f1.csv", cleaning));
+        let saved = store.save_draft(draft.id, "budget_2", cleaning.clone()).unwrap();
+        assert_eq!(
+            (saved.file.as_str(), saved.cleaning.clone()),
+            ("f1.csv", cleaning.clone())
+        );
         assert_eq!(store.upload_named("budget_2").unwrap().unwrap().cleaning, cleaning);
         assert!(store.drafts_of(admin.id).unwrap().is_empty());
         assert!(matches!(
-            store.save_draft(draft.id, "again", cleaning),
+            store.save_draft(draft.id, "again", cleaning.clone()),
             Err(AccountError::UploadNotFound)
         ));
 

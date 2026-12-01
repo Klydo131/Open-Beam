@@ -161,10 +161,7 @@ fn restore_uploads(engine: &beam_engine::Engine, accounts: &Store) {
         return;
     }
     for upload in accounts.uploads().unwrap_or_default() {
-        let cleaning = beam_engine::Cleaning {
-            drop_empty_rows: upload.cleaning.drop_empty_rows,
-            drop_duplicate_rows: upload.cleaning.drop_duplicate_rows,
-        };
+        let cleaning = review::engine_cleaning(&upload.cleaning);
         let format = uploads::format_of(&upload.file);
         if let Err(e) = engine.add_upload_cleaned(&upload.name, &upload.file, format, cleaning) {
             eprintln!("beam: uploaded dataset '{}' is unavailable: {e}", upload.name);

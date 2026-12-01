@@ -43,6 +43,28 @@ fn type_label(ty: ColumnType) -> &'static str {
     }
 }
 
+/// What the engine applies when reading an upload saved with `cleaning`.
+/// A reading whose code this version does not know is reported and left
+/// out, so the column stays as the file has it.
+pub fn engine_cleaning(cleaning: &Cleaning) -> beam_engine::Cleaning {
+    beam_engine::Cleaning {
+        drop_empty_rows: cleaning.drop_empty_rows,
+        drop_duplicate_rows: cleaning.drop_duplicate_rows,
+        read_as: cleaning
+            .read_as
+            .iter()
+            .filter_map(|(column, code)| match beam_engine::ReadAs::parse(code) {
+                Some(read_as) => Some((column.clone(), read_as)),
+                None => {
+                    eprintln!("beam: unknown reading {code} for column {column} left out");
+                    None
+                }
+            })
+            .collect(),
+        strict_dates: cleaning.strict_dates,
+    }
+}
+
 fn plural(n: u64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -95,6 +117,26 @@ pub async fn review(
             .await
         }
     };
+    // Readings are worked out over the whole file; one that cannot be
+    // worked out is simply not offered.
+    let suggestions = {
+        let worker = state.clone();
+        let file = draft.file.clone();
+        tokio::task::spawn_blocking(move || worker.engine.read_as_suggestions(&file, format_of(&file)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    // One choice per column: a single reading, or several the person
+    // must choose between.
+    let mut readings: Vec<(String, Vec<beam_engine::Suggestion>)> = Vec::new();
+    for suggestion in suggestions {
+        match readings.iter_mut().find(|(c, _)| *c == suggestion.column) {
+            Some((_, list)) => list.push(suggestion),
+            None => readings.push((suggestion.column.clone(), vec![suggestion])),
+        }
+    }
     let Ok(Ok(preview)) = preview else {
         return message_page(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -148,6 +190,36 @@ pub async fn review(
                     p { strong { "No values in: " (preview.empty_columns.join(", ")) "." } " The column is kept so the layout matches your file." }
                 }
             }
+            @if !readings.is_empty() {
+                h2 { "Numbers and dates kept as text" }
+                p {
+                    "Excel and Google Sheets would turn these into numbers or dates as the file opens, guessing the day and month order from the computer's settings. "
+                    "Open Beam guesses nothing: say how to read them, or leave them as text. Values that do not fit are left empty."
+                }
+                @for (index, (column, options)) in readings.iter().enumerate() {
+                    div.finding {
+                        p { strong { (column) } }
+                        @if options.len() == 1 {
+                            @let one = &options[0];
+                            label.check {
+                                input type="checkbox" name={ "read_as_" (index) } value={ (one.read_as.code()) "|" (column) } checked[one.left_empty == 0];
+                                span { "Read as " (one.read_as.label().to_lowercase()) }
+                            }
+                            (reading_facts(one))
+                        } @else {
+                            p.hint { "Every value fits more than one reading, so only you can say which is right." }
+                            label.check { input type="radio" name={ "read_as_" (index) } value="" checked; span { "Leave as text" } }
+                            @for option in options {
+                                label.check {
+                                    input type="radio" name={ "read_as_" (index) } value={ (option.read_as.code()) "|" (column) };
+                                    span { "Read as " (option.read_as.label().to_lowercase()) }
+                                }
+                                (reading_facts(option))
+                            }
+                        }
+                    }
+                }
+            }
             p.hint { "Tidying does not change your file. It is applied whenever the dataset is read, so it can always be checked." }
             h2 { "Name" }
             label for="name" { "Dataset name" }
@@ -195,18 +267,35 @@ pub async fn review(
     page(StatusCode::OK, layout("Review before saving", Some(&signed), body))
 }
 
-#[derive(Deserialize)]
-pub struct SaveForm {
-    csrf: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    drop_empty: Option<String>,
-    #[serde(default)]
-    drop_duplicates: Option<String>,
+/// How many values a reading takes, an example, and what it leaves empty.
+fn reading_facts(s: &beam_engine::Suggestion) -> maud::Markup {
+    html! {
+        p.hint {
+            (plural(s.converted, "value fits", "values fit"))
+            @if let Some((before, after)) = &s.example { ", such as " code { (before) } " read as " code { (after) } }
+            "."
+            @if s.left_empty > 0 {
+                " " strong { (plural(s.left_empty, "value would be left empty", "values would be left empty")) }
+                @if let Some(misfit) = &s.misfit { ", such as " code { (misfit) } }
+                "."
+            }
+        }
+    }
 }
 
-pub async fn save(State(state): App, Path(id): Path<i64>, headers: HeaderMap, Form(form): Form<SaveForm>) -> Response {
+pub async fn save(
+    State(state): App,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let field = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let form = SaveForm {
+        csrf: field("csrf").unwrap_or_default(),
+        name: field("name").unwrap_or_default(),
+        drop_empty: field("drop_empty"),
+        drop_duplicates: field("drop_duplicates"),
+    };
     let signed = match require_signed_in(&state, &headers) {
         Ok(signed) => signed,
         Err(response) => return response,
@@ -237,14 +326,27 @@ pub async fn save(State(state): App, Path(id): Path<i64>, headers: HeaderMap, Fo
     {
         return back("name-taken");
     }
+    // Each reading names a known code and a column; one per column.
+    let mut read_as: Vec<(String, String)> = Vec::new();
+    for (key, value) in &pairs {
+        if !key.starts_with("read_as_") || value.is_empty() {
+            continue;
+        }
+        let Some((code, column)) = value.split_once('|') else {
+            return back("failed");
+        };
+        if beam_engine::ReadAs::parse(code).is_none() || read_as.iter().any(|(c, _)| c == column) {
+            return back("failed");
+        }
+        read_as.push((column.to_string(), code.to_string()));
+    }
     let cleaning = Cleaning {
         drop_empty_rows: form.drop_empty.as_deref() == Some("yes"),
         drop_duplicate_rows: form.drop_duplicates.as_deref() == Some("yes"),
+        read_as,
+        strict_dates: true,
     };
-    let engine_cleaning = beam_engine::Cleaning {
-        drop_empty_rows: cleaning.drop_empty_rows,
-        drop_duplicate_rows: cleaning.drop_duplicate_rows,
-    };
+    let engine_cleaning = engine_cleaning(&cleaning);
     if let Err(e) = state
         .engine
         .add_upload_cleaned(&name, &draft.file, format_of(&draft.file), engine_cleaning)
@@ -266,6 +368,13 @@ pub async fn save(State(state): App, Path(id): Path<i64>, headers: HeaderMap, Fo
             })
         }
     }
+}
+
+struct SaveForm {
+    csrf: String,
+    name: String,
+    drop_empty: Option<String>,
+    drop_duplicates: Option<String>,
 }
 
 #[derive(Deserialize)]

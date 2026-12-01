@@ -1789,6 +1789,7 @@ async fn tidying_survives_a_restart() {
         let cleaning = beam_accounts::Cleaning {
             drop_empty_rows: true,
             drop_duplicate_rows: true,
+            ..Default::default()
         };
         store.save_draft(draft.id, "reports", cleaning).unwrap();
     }
@@ -5267,4 +5268,83 @@ max = 35.0
     let (page, _) = preview(&site, &ada, &csrf, &described).await;
     assert!(!page.body.contains("Same name, new meaning"), "{}", page.body);
     assert!(page.body.contains("<td>100.75</td><td>100.75</td>"));
+}
+
+#[tokio::test]
+async fn numbers_and_dates_kept_as_text_are_read_only_as_the_owner_says() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let csv = b"zip,amount,pct,paid\n00123,\"$1,234.50\",12%,03/04/2024\n09876,\"(2,000.00)\",5%,05/06/2024\n";
+    let drafted = upload_draft(&site, &bob, &csrf, "money.csv", csv).await;
+    let review_path = drafted.location().to_string();
+    let review = get(&site, &review_path, Some(&bob)).await.body;
+    assert!(review.contains("Numbers and dates kept as text"), "{review}");
+    // One clear reading is offered, already ticked; the codes are not.
+    assert!(review.contains("value=\"number_point|amount\" checked"), "{review}");
+    assert!(review.contains("value=\"percent_point|pct\" checked"));
+    assert!(!review.contains("|zip\""), "codes with leading zeros are never numbers");
+    // Dates that fit both orders start as text, with both orders to choose.
+    assert!(review.contains("value=\"date_day_first|paid\"") && review.contains("value=\"date_month_first|paid\""));
+    assert!(review.contains("<code>$1,234.50</code> read as <code>1234.5</code>"));
+    let index = |column: &str| {
+        let at = review.find(&format!("|{column}\"")).unwrap();
+        let name_at = review[..at].rfind("name=\"read_as_").unwrap() + "name=\"".len();
+        review[name_at..].split('"').next().unwrap().to_string()
+    };
+    let (amount, pct, paid) = (index("amount"), index("pct"), index("paid"));
+    let saved = submit(
+        &site,
+        &bob,
+        &csrf,
+        &format!("{review_path}/save"),
+        &[
+            ("name", "money"),
+            (&amount, "number_point|amount"),
+            (&pct, "percent_point|pct"),
+            (&paid, "date_month_first|paid"),
+        ],
+    )
+    .await;
+    assert_eq!(saved.location(), "/datasets/money");
+    let set = crate::catalog::entity_set(&site.state.engine.dataset("money").unwrap());
+    let edm = |name: &str| set.properties.iter().find(|p| p.name == name).unwrap().edm;
+    assert_eq!(
+        (edm("zip"), edm("amount"), edm("pct"), edm("paid")),
+        (
+            beam_odata::EdmType::String,
+            beam_odata::EdmType::Double,
+            beam_odata::EdmType::Double,
+            beam_odata::EdmType::Date
+        )
+    );
+    let rows = feed(&site, "/odata/money?$orderby=_row").await.json();
+    assert_eq!(rows["value"][0]["amount"], json!(1234.5));
+    assert_eq!(rows["value"][1]["amount"], json!(-2000.0));
+    assert_eq!(rows["value"][0]["pct"], json!(0.12));
+    assert_eq!(rows["value"][0]["paid"], "2024-03-04", "month first, as chosen");
+    assert_eq!(rows["value"][0]["zip"], "00123");
+    // After a restart the readings still apply, from what was saved.
+    let kept = site.state.accounts.upload_named("money").unwrap().unwrap();
+    assert_eq!(kept.cleaning.read_as.len(), 3);
+    assert!(kept.cleaning.strict_dates);
+    // Without a choice, ambiguous dates stay text: nothing is guessed.
+    let second = upload(&site, &bob, &csrf, "money2.csv", csv, "money_plain").await;
+    assert_eq!(second.status, StatusCode::SEE_OTHER);
+    let plain = crate::catalog::entity_set(&site.state.engine.dataset("money_plain").unwrap());
+    assert_eq!(
+        plain.properties.iter().find(|p| p.name == "paid").unwrap().edm,
+        beam_odata::EdmType::String
+    );
+    // A reading for a column that is not text is refused, not ignored.
+    let drafted = upload_draft(&site, &bob, &csrf, "again.csv", csv).await;
+    let bad = submit(
+        &site,
+        &bob,
+        &csrf,
+        &format!("{}/save", drafted.location()),
+        &[("name", "bad"), ("read_as_0", "number_point|nothing")],
+    )
+    .await;
+    assert!(bad.location().contains("error=failed"), "{}", bad.location());
+    assert!(site.state.engine.dataset("bad").is_none());
 }

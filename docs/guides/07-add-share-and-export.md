@@ -13,6 +13,18 @@
      an earlier row exactly, and columns with no values. Tick what you want
      tidied. Empty rows are ticked for you; repeated rows are left to you,
      because sometimes identical rows are genuine.
+   - **Numbers and dates kept as text** appears when a column holds
+     numbers written with thousands separators or currency signs
+     (`$1,234.50`, `1.234,50 €`, `(20.00)` for a negative), percentages
+     (`12%`), or dates not written year first (`03/04/2024`). Excel and
+     Google Sheets would convert these as the file opens, guessing the day
+     and month order from your computer's settings. Open Beam guesses
+     nothing: it says how many values fit each reading, shows an example,
+     and counts any value that would be left empty. A clear reading is
+     ticked for you; when the values fit both day-first and month-first,
+     the column stays text until you choose. Codes with leading zeros
+     (postal codes, phone and account numbers) are never offered as
+     numbers.
    - **Name** is suggested from the file name. Change it if you like.
    - The first rows are shown so you can see the file was read correctly.
 5. Select **Save dataset**. Only now does it become a dataset that can be
@@ -89,8 +101,9 @@ These are on the list to improve. Until then, check the review page.
   UTF-8"). Files saved as Latin-1 or "Unicode text" (UTF-16) are refused.
 - **A first row of numbers** (for example `2023,2024`) is read as data, not as
   column names, and the columns are named `column0`, `column1`.
-- **Dates such as 01/02/2024** are read as day first (1 February 2024). Use
-  `2024-02-01` to be unambiguous.
+- **Dates such as 01/02/2024** stay text until you choose day first or
+  month first on the review page. Files added before this was possible
+  keep the order they were read with; add the file again to choose.
 - **Times with a time-zone offset** are kept as text.
 - **Excel formulas** are read using the value Excel last saved. A formula that
   was never calculated arrives empty.
