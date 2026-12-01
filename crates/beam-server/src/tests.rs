@@ -5682,3 +5682,77 @@ async fn a_pivot_downloads_as_the_figures_shown_with_numbers_as_numbers() {
         Some(&Data::String("<script>alert(1)</script>".into()))
     );
 }
+
+#[tokio::test]
+async fn the_developers_page_gives_code_that_works_against_this_server() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let page = get(&site, "/developers", Some(&bob)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = &page.body;
+    // This server's address and a dataset the reader can see, never a secret.
+    assert!(
+        body.contains("http://beam.test:9000/api/v1/datasets/sales/rows.parquet"),
+        "{body}"
+    );
+    assert!(body.contains("obt_your_token") && !body.contains(USER_PASSWORD));
+    for section in [
+        "id=\"curl\"",
+        "id=\"python\"",
+        "id=\"r\"",
+        "id=\"javascript\"",
+        "id=\"duckdb\"",
+        "id=\"sql\"",
+        "id=\"mcp\"",
+    ] {
+        assert!(body.contains(section), "{section}");
+    }
+    assert!(body.contains("user=bob dbname=beam"));
+    assert!(get(&site, "/", Some(&bob)).await.body.contains("href=\"/developers\""));
+    // The addresses on the page answer, with a real token in place.
+    let token = new_token(&site, &bob, &csrf, "dev").await;
+    for path in [
+        "/api/v1/datasets",
+        "/api/v1/datasets/sales/rows?top=10&count=true",
+        "/api/v1/datasets/sales/rows.parquet",
+        "/api/v1/openapi.json",
+    ] {
+        assert_eq!(bearer(&site, path, &token).await.status, StatusCode::OK, "{path}");
+    }
+    let paged = bearer(&site, "/api/v1/datasets/sales/rows?skip=0", &token).await.json();
+    assert_eq!(paged["rows"].as_array().unwrap().len(), 4);
+    assert!(paged["next_skip"].is_null(), "the loop on the page stops");
+    assert!(body.contains("if page[&quot;next_skip&quot;] is None:"), "{body}");
+    assert!(
+        !body.contains("&quot;top&quot;: 1000"),
+        "an explicit top would stop the loop after one page"
+    );
+    assert_eq!(get(&site, "/developers", None).await.status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn following_next_skip_as_the_developers_page_does_reads_every_row() {
+    // Two rows a page: the loop on the Developers page must still read all four.
+    let site = site(false, 2);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let token = new_token(&site, &bob, &csrf, "loop").await;
+    let (mut rows, mut skip, mut pages) = (Vec::new(), 0u64, 0);
+    loop {
+        let page = bearer(&site, &format!("/api/v1/datasets/sales/rows?skip={skip}"), &token)
+            .await
+            .json();
+        rows.extend(page["rows"].as_array().unwrap().clone());
+        pages += 1;
+        match page["next_skip"].as_u64() {
+            None => break,
+            Some(next) => skip = next,
+        }
+        assert!(pages < 10, "the loop must end");
+    }
+    assert_eq!((rows.len(), pages), (4, 2));
+    // Asking for a number of rows means only that many: no next page.
+    let capped = bearer(&site, "/api/v1/datasets/sales/rows?top=1&skip=0", &token)
+        .await
+        .json();
+    assert!(capped["next_skip"].is_null());
+}

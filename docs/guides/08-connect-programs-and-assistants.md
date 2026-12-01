@@ -6,6 +6,11 @@ SQL tools, and AI assistants. All of it is **read-only**: nothing connected
 this way can change or delete data, and each connection sees exactly the
 datasets its account can see in the browser.
 
+Signed in, the **Developers** page (top bar) has the same snippets ready to
+copy for curl, Python, R, JavaScript, DuckDB, SQL clients and AI assistants,
+using your server's address and a dataset you can read. Only the token is
+left for you to fill in.
+
 ## Step 1: Create a personal API token
 
 Programs sign in with a token instead of your password, so you can give each

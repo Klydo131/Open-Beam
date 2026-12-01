@@ -70,6 +70,7 @@ pub fn layout(title: &str, signed: Option<&Signed>, body: Markup) -> Markup {
                             }
                             a href="/account" { "Settings" }
                             a href="/learn" { "Learn" }
+                            a href="/developers" { "Developers" }
                         }
                         form.signout method="post" action="/logout" {
                             input type="hidden" name="csrf" value=(signed.session.csrf);
@@ -615,7 +616,7 @@ fn tokens_section(state: &AppState, signed: &Signed, new_secret: Option<&str>) -
     html! {
         section.panel.narrow #tokens {
             h2 { "API tokens" }
-            p.hint { "For tools that connect on your behalf: the API, AI assistants, scripts. A token can read what you can read, nothing more, and can be limited to some datasets and to a time. Send it as " code { "Authorization: Bearer <token>" } "." }
+            p.hint { "For tools that connect on your behalf: the API, AI assistants, scripts. A token can read what you can read, nothing more, and can be limited to some datasets and to a time. Send it as " code { "Authorization: Bearer <token>" } ". The " a href="/developers" { "Developers" } " page has code to copy." }
             @if let Some(secret) = new_secret {
                 div.notice.ok role="status" {
                     p { strong { "Copy your new token now." } " It will not be shown again." }

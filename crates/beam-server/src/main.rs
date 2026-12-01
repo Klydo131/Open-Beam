@@ -9,6 +9,7 @@ mod catalog;
 mod chart;
 mod config;
 mod curate;
+mod developers;
 mod export;
 mod feed;
 mod learn;

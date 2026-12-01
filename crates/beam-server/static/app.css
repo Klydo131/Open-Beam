@@ -363,3 +363,5 @@ table.pivot .row-total { border-left: 2px solid var(--border); }
 table.pivot tfoot th, table.pivot tfoot td { border-top: 2px solid var(--border); }
 table.pivot tbody th a { color: var(--link); }
 .hint code { white-space: nowrap; }
+section.snippet pre { margin: 0.4rem 0 0; padding: 0.7rem 0.9rem; background: var(--raised); border: 1px solid var(--border); border-radius: 6px; font-size: 0.82em; overflow-x: auto; white-space: pre; }
+section.snippet pre code { background: none; border: 0; padding: 0; font-size: inherit; white-space: pre; }
