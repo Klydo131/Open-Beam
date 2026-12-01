@@ -747,7 +747,7 @@ pub type Examples = (Vec<String>, Vec<Vec<Value>>);
 const EXAMPLES: u32 = 3;
 
 /// The key and the first few other columns: enough to recognise a row.
-async fn examples(state: &Arc<AppState>, set: &EntitySet, key: &str) -> Option<Examples> {
+async fn example_rows_of(state: &Arc<AppState>, set: &EntitySet, key: &str) -> Option<Examples> {
     let mut columns = vec![key.to_string()];
     columns.extend(
         set.properties
@@ -799,14 +799,23 @@ pub async fn checks(state: &Arc<AppState>, model: &Model) -> Arc<Checks> {
             return checks.clone();
         }
     }
+    let checks = Arc::new(measure(state, model, true).await);
+    *kept = Some((std::time::Instant::now(), checks.clone()));
+    checks
+}
+
+/// Checks `model` against the data now, kept nowhere: for the model in
+/// force through [`checks`], and for a proposed one in a preview, where
+/// `examples` is false since only the figures are compared.
+pub async fn measure(state: &Arc<AppState>, model: &Model, examples: bool) -> Checks {
     let set = |dataset: &str| state.engine.dataset(dataset).map(|d| crate::catalog::entity_set(&d));
     let mut checks = Checks::default();
     for object in &model.objects {
         let planned = set(&object.dataset).and_then(|s| beam_odata::plan_key_check(&s, &object.key).ok());
         checks.keys.push(figures(state, planned).await);
         let example = match set(&object.dataset) {
-            Some(s) => examples(state, &s, &object.key).await,
-            None => None,
+            Some(s) if examples => example_rows_of(state, &s, &object.key).await,
+            _ => None,
         };
         checks.examples.push(example);
     }
@@ -836,6 +845,7 @@ pub async fn checks(state: &Arc<AppState>, model: &Model) -> Arc<Checks> {
         let counted = figures(state, planned).await;
         checks.rules.push(counted);
         let breakers = match counted {
+            _ if !examples => None,
             Some([_, 0.0]) => Some(Vec::new()),
             Some(_) => {
                 let planned = model.object(&rule.object).and_then(|o| {
@@ -851,8 +861,6 @@ pub async fn checks(state: &Arc<AppState>, model: &Model) -> Arc<Checks> {
         };
         checks.breakers.push(breakers);
     }
-    let checks = Arc::new(checks);
-    *kept = Some((std::time::Instant::now(), checks.clone()));
     checks
 }
 

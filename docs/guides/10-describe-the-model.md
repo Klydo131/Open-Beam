@@ -195,7 +195,13 @@ was started with an `ontology` file. Nothing changes until the last step:
    is sound, lists what applying it does: each object, link, metric and
    rule added, changed or removed, and each joined dataset made, made
    again or removed. A removed joined dataset shows how many descriptions,
-   verified questions and watches go with it.
+   verified questions and watches go with it. Under **The numbers,
+   before and after**, the preview works out on the data now what the
+   change would move: each metric's value, each rule's breaking rows,
+   each object's keys and each link's rows pointing nowhere. A metric,
+   rule, object or link that keeps its name but would count something
+   else is marked **Same name, new meaning**: everyone and every AI
+   assistant using that name gets the new number, so read it twice.
 3. **Apply change** makes the new model live at once, with no restart,
    and saves the file. If any step fails, such as a joined dataset that
    cannot be made or a file that cannot be saved, everything is put back

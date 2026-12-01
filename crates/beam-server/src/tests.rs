@@ -5194,3 +5194,62 @@ async fn the_query_shown_is_the_one_that_ran() {
         chart.body
     );
 }
+
+#[tokio::test]
+async fn a_preview_shows_the_numbers_a_change_moves_and_flags_new_meanings() {
+    let metric = r#"
+[[metric]]
+name = "revenue"
+object = "Sale"
+aggregate = "sum"
+column = "amount"
+
+[[rule]]
+name = "sensible_amounts"
+object = "Sale"
+column = "amount"
+check = "between"
+min = 15.0
+max = 35.0
+"#;
+    let model = format!("{SALE_AND_ITEM}{OF_ITEM}{metric}");
+    let site = editable_site(&model);
+    let (ada, csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    // Sum to average: the same name now means something else.
+    let averaged = model.replace("aggregate = \"sum\"", "aggregate = \"avg\"");
+    let (page, _) = preview(&site, &ada, &csrf, &averaged).await;
+    assert!(page.body.contains("The numbers, before and after"), "{}", page.body);
+    assert!(
+        page.body.contains("<td>100.75</td><td>25.19</td>"),
+        "sum 100.75 becomes average 25.19: {}",
+        page.body
+    );
+    assert!(page.body.contains("Same name, new meaning"));
+    // A rule's bound: 2 rows break it now, 3 would.
+    let tighter = model.replace("max = 35.0", "max = 25.0");
+    let (page, _) = preview(&site, &ada, &csrf, &tighter).await;
+    assert!(
+        page.body.contains("<td>2 breaking</td><td>3 breaking</td>"),
+        "{}",
+        page.body
+    );
+    // A link pointed at another column: rows that point nowhere change.
+    let repointed = model
+        .replace("key = \"id\"", "key = \"label\"")
+        .replace("column = \"order_id\"\n", "column = \"region\"\n");
+    let (page, _) = preview(&site, &ada, &csrf, &repointed).await;
+    assert!(
+        page.body
+            .contains("<td>0 pointing to nothing</td><td>4 pointing to nothing</td>"),
+        "{}",
+        page.body
+    );
+    // Only a description changed: no numbers move, nothing is flagged.
+    let described = model.replace(
+        "name = \"revenue\"",
+        "name = \"revenue\"\ndescription = \"Money taken.\"",
+    );
+    let (page, _) = preview(&site, &ada, &csrf, &described).await;
+    assert!(!page.body.contains("Same name, new meaning"), "{}", page.body);
+    assert!(page.body.contains("<td>100.75</td><td>100.75</td>"));
+}

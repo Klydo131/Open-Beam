@@ -201,6 +201,117 @@ pub fn plan(state: &AppState, text: &str) -> Plan {
     plan
 }
 
+/// One figure of the model, before and after a change.
+pub struct Compared {
+    pub what: String,
+    pub before: String,
+    pub after: String,
+    /// The name stays but what it counts does not: the change people most
+    /// often miss, since every report and assistant keeps using the name.
+    pub new_meaning: bool,
+}
+
+fn shown(value: Option<String>) -> String {
+    value.unwrap_or_else(|| "could not be worked out".into())
+}
+
+/// The numbers a change would move, worked out on the data now: each
+/// metric's value, each rule's breaking rows, each object's key and each
+/// link's rows pointing nowhere, for everything added, changed or removed.
+pub async fn numbers(state: &Arc<AppState>, new: &Model) -> Vec<Compared> {
+    use crate::chart::format_number;
+    let current = state.model();
+    let empty = Model::default();
+    let old = current.as_deref().unwrap_or(&empty);
+    let (was, will) = (
+        model::measure(state, old, false).await,
+        model::measure(state, new, false).await,
+    );
+    let mut out = Vec::new();
+    // Items under one name in either model whose figure or shape differs.
+    fn pair<'a, T: std::fmt::Debug>(
+        old: &'a [T],
+        new: &'a [T],
+        name: impl Fn(&T) -> &String,
+    ) -> Vec<(String, Option<usize>, Option<usize>)> {
+        let mut names: Vec<String> = old.iter().chain(new).map(|t| name(t).clone()).collect();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|n| {
+                let o = old.iter().position(|t| *name(t) == n);
+                let w = new.iter().position(|t| *name(t) == n);
+                let same = matches!((o, w), (Some(a), Some(b)) if format!("{:?}", old[a]) == format!("{:?}", new[b]));
+                (!same).then_some((n, o, w))
+            })
+            .collect()
+    }
+    for (name, o, w) in pair(&old.metrics, &new.metrics, |m| &m.name) {
+        let value = |checks: &model::Checks, i: Option<usize>| {
+            i.and_then(|i| checks.metrics.get(i).copied().flatten())
+                .map(|[v]| format_number(v))
+        };
+        let (before, after) = (value(&was, o), value(&will, w));
+        let meaning =
+            matches!((o, w), (Some(a), Some(b)) if old.metrics[a].definition() != new.metrics[b].definition());
+        out.push(Compared {
+            what: format!("Metric {name}"),
+            new_meaning: o.is_some() && w.is_some() && (meaning || before != after),
+            before: o.map_or("not there".into(), |_| shown(before)),
+            after: w.map_or("removed".into(), |_| shown(after)),
+        });
+    }
+    for (name, o, w) in pair(&old.rules, &new.rules, |r| &r.name) {
+        let breaking = |checks: &model::Checks, i: Option<usize>| {
+            i.and_then(|i| checks.rules.get(i).copied().flatten())
+                .map(|[_, b]| format!("{} breaking", format_number(b)))
+        };
+        let (before, after) = (breaking(&was, o), breaking(&will, w));
+        let meaning = matches!((o, w), (Some(a), Some(b)) if old.rules[a].meaning() != new.rules[b].meaning());
+        out.push(Compared {
+            what: format!("Rule {name}"),
+            new_meaning: o.is_some() && w.is_some() && meaning,
+            before: o.map_or("not there".into(), |_| shown(before)),
+            after: w.map_or("removed".into(), |_| shown(after)),
+        });
+    }
+    for (name, o, w) in pair(&old.objects, &new.objects, |o| &o.name) {
+        let keys = |checks: &model::Checks, i: Option<usize>| {
+            i.and_then(|i| checks.keys.get(i).copied().flatten())
+                .map(|[rows, distinct, empty]| {
+                    format!(
+                        "{} rows, {} repeated, {} empty keys",
+                        format_number(rows),
+                        format_number(rows - distinct - empty),
+                        format_number(empty)
+                    )
+                })
+        };
+        let moved = matches!((o, w), (Some(a), Some(b)) if (&old.objects[a].dataset, &old.objects[a].key) != (&new.objects[b].dataset, &new.objects[b].key));
+        out.push(Compared {
+            what: format!("Object {name}"),
+            new_meaning: moved,
+            before: o.map_or("not there".into(), |_| shown(keys(&was, o))),
+            after: w.map_or("removed".into(), |_| shown(keys(&will, w))),
+        });
+    }
+    for (name, o, w) in pair(&old.links, &new.links, |l| &l.name) {
+        let orphans = |checks: &model::Checks, i: Option<usize>| {
+            i.and_then(|i| checks.links.get(i).copied().flatten())
+                .map(|[_, nowhere]| format!("{} pointing to nothing", format_number(nowhere)))
+        };
+        let moved = matches!((o, w), (Some(a), Some(b)) if old.links[a].forward() != new.links[b].forward());
+        out.push(Compared {
+            what: format!("Link {name}"),
+            new_meaning: moved,
+            before: o.map_or("not there".into(), |_| shown(orphans(&was, o))),
+            after: w.map_or("removed".into(), |_| shown(orphans(&will, w))),
+        });
+    }
+    out
+}
+
 /// What is written about `name`, or a problem: a preview must never say
 /// nothing would be lost when it could not look.
 fn kept(state: &AppState, plan: &mut Plan, name: &str) -> Option<[u64; 3]> {
@@ -419,7 +530,14 @@ pub struct EditForm {
     digest: String,
 }
 
-fn plan_page(signed: &crate::auth::Signed, text: &str, plan: &Plan, error: Option<&str>, digest: &str) -> Markup {
+fn plan_page(
+    signed: &crate::auth::Signed,
+    text: &str,
+    plan: &Plan,
+    numbers: &[Compared],
+    error: Option<&str>,
+    digest: &str,
+) -> Markup {
     let csrf = &signed.session.csrf;
     html! {
         p.crumbs { a href="/model" { "Model" } " / Edit" }
@@ -445,6 +563,21 @@ fn plan_page(signed: &crate::auth::Signed, text: &str, plan: &Plan, error: Optio
                                 } }
                         }
                     }
+                }
+                @if !numbers.is_empty() {
+                    h3 { "The numbers, before and after" }
+                    p.hint { "Worked out on the data now. Everyone and every AI assistant using these names will get the new numbers." }
+                    div.tablewrap { table {
+                        thead { tr { th { "What" } th { "Now" } th { "After applying" } } }
+                        tbody { @for n in numbers {
+                            tr {
+                                th scope="row" { (n.what)
+                                    @if n.new_meaning { br; span.status.alert { "Same name, new meaning" } } }
+                                td { (n.before) }
+                                td { (n.after) }
+                            }
+                        } }
+                    } }
                 }
                 @if let Some(model) = &plan.model {
                     @let suggestions = model.suggestions();
@@ -488,7 +621,11 @@ pub async fn plan_route(State(state): App, headers: HeaderMap, Form(form): Form<
             "The preview could not be made.",
         );
     };
-    let body = plan_page(&signed, &form.text, &plan, None, &digest(&on_disk));
+    let compared = match &plan.model {
+        Some(new) => numbers(&state, new).await,
+        None => Vec::new(),
+    };
+    let body = plan_page(&signed, &form.text, &plan, &compared, None, &digest(&on_disk));
     page(StatusCode::OK, layout("Preview the change", Some(&signed), body))
 }
 
@@ -517,7 +654,11 @@ pub async fn apply_route(State(state): App, headers: HeaderMap, Form(form): Form
             let Ok(plan) = tokio::task::spawn_blocking(move || plan(&worker, &text)).await else {
                 return message_page(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong", &error);
             };
-            let body = plan_page(&signed, &form.text, &plan, Some(&error), &form.digest);
+            let compared = match &plan.model {
+                Some(new) => numbers(&state, new).await,
+                None => Vec::new(),
+            };
+            let body = plan_page(&signed, &form.text, &plan, &compared, Some(&error), &form.digest);
             page(StatusCode::CONFLICT, layout("Preview the change", Some(&signed), body))
         }
     }
