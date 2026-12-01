@@ -3771,6 +3771,37 @@ async fn the_model_can_never_name_a_private_upload_and_reports_bad_keys_and_link
     let page = get(&site, "/model", Some(&ada)).await;
     assert!(page.body.contains("1 repeated, 0 empty keys"), "{}", page.body);
     assert!(page.body.contains("120 point to nothing"), "{}", page.body);
+    // Joining on a repeated key quietly takes the first row: say so where
+    // the joined rows are read, by people and by assistants.
+    let note =
+        "1 row in sales repeats a Market key. Where label names a repeated key, only the first matching row is used.";
+    let joined = get(&site, "/datasets/many_with_sales", Some(&ada)).await;
+    assert!(joined.body.contains(note), "{}", joined.body);
+    let (again, csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let token = new_token(&site, &again, &csrf, "t").await;
+    let rows = mcp_call(
+        &site,
+        &token,
+        "query_rows",
+        json!({ "name": "many_with_sales", "top": 1 }),
+    )
+    .await;
+    assert_eq!(rows["notes"], json!([note]));
+    let summed = mcp_call(
+        &site,
+        &token,
+        "summarize_dataset",
+        json!({ "name": "many_with_sales", "group": "label" }),
+    )
+    .await;
+    assert_eq!(summed["notes"], json!([note]));
+    // A dataset no link made carries no note.
+    let plain = mcp_call(&site, &token, "query_rows", json!({ "name": "sales", "top": 1 })).await;
+    assert!(plain.get("notes").is_none());
+    assert!(!get(&site, "/datasets/sales", Some(&ada))
+        .await
+        .body
+        .contains("only the first matching row"));
 }
 
 #[tokio::test]

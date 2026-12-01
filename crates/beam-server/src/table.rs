@@ -446,6 +446,7 @@ pub async fn dataset(
         ..TableQuery::default()
     };
 
+    let repeats = crate::model::repeat_notes(&state, &set.name).await;
     let body = html! {
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         (crate::learn::spot("download", "the Download buttons on the right give you exactly the rows on screen."))
@@ -457,6 +458,7 @@ pub async fn dataset(
             }
         }
         (dataset_tabs(set, Tab::Table, &carried, can_manage(&signed, &entry)))
+        @for note in &repeats { p.notice role="status" { (note) } }
         (crate::learn::spot("filter", "choose a column, a condition and a value, then Apply."))
         form.filter method="get" action={ "/datasets/" (set.name) } {
             @if let Some(column) = view.sort {
