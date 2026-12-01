@@ -54,16 +54,7 @@ pub fn plan_summary(
 
     let value = value_sql(set, measure, aggregate)?;
 
-    let label = match (group.edm, bucket) {
-        (EdmType::String, _) => group_ident.clone(),
-        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Day) => format!("strftime({group_ident}, '%Y-%m-%d')"),
-        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Month) => format!("strftime({group_ident}, '%Y-%m')"),
-        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Year) => format!("strftime({group_ident}, '%Y')"),
-        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Quarter) => {
-            format!("strftime({group_ident}, '%Y') || '-Q' || quarter({group_ident})")
-        }
-        _ => format!("CAST({group_ident} AS VARCHAR)"),
-    };
+    let label = label_sql(group, bucket);
     let ordered = !matches!(group.edm, EdmType::String | EdmType::Boolean);
     let order = if ordered {
         format!("min({group_ident}) ASC NULLS LAST")
@@ -80,6 +71,67 @@ pub fn plan_summary(
         limit.saturating_add(1),
     );
     Ok(Summary { sql, params, ordered })
+}
+
+/// A group's label: dates by `bucket`, everything else as text.
+fn label_sql(group: &crate::Property, bucket: Bucket) -> String {
+    let group_ident = quote_ident(&group.name);
+    match (group.edm, bucket) {
+        (EdmType::String, _) => group_ident,
+        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Day) => format!("strftime({group_ident}, '%Y-%m-%d')"),
+        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Month) => format!("strftime({group_ident}, '%Y-%m')"),
+        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Year) => format!("strftime({group_ident}, '%Y')"),
+        (EdmType::Date | EdmType::DateTimeOffset, Bucket::Quarter) => {
+            format!("strftime({group_ident}, '%Y') || '-Q' || quarter({group_ident})")
+        }
+        _ => format!("CAST({group_ident} AS VARCHAR)"),
+    }
+}
+
+/// A two-way summary, as a pivot table shows it: one value per pair of
+/// `rows_by` and `columns_by` groups, and totals for each row, each column
+/// and everything. Totals are worked out from the rows themselves, never by
+/// adding up cells, so an average or a smallest value is right too. Returns
+/// `(row TEXT, column TEXT, value DOUBLE, level INTEGER)` rows, totals
+/// first: level 3 is the grand total, 2 a column's total, 1 a row's total
+/// and 0 a cell; a label is NULL where it is totalled over. At most
+/// `limit` rows, plus one to tell that more were left out.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_crosstab(
+    set: &EntitySet,
+    rows_by: &str,
+    columns_by: &str,
+    measure: Option<&str>,
+    aggregate: Aggregate,
+    bucket: Bucket,
+    filter_text: Option<&str>,
+    limit: u64,
+) -> Result<Summary, QueryError> {
+    let unknown = |name: &str| QueryError::UnknownProperty(name.to_string());
+    let row = set.property(rows_by).ok_or_else(|| unknown(rows_by))?;
+    let column = set.property(columns_by).ok_or_else(|| unknown(columns_by))?;
+    if row.name == column.name {
+        return Err(QueryError::InvalidValue("columns"));
+    }
+    let value = value_sql(set, measure, aggregate)?;
+    let (r, c) = (label_sql(row, bucket), label_sql(column, bucket));
+    let mut params = Vec::new();
+    let where_sql = where_sql(set, filter_text, &mut params)?;
+    let sql = format!(
+        "SELECT CASE WHEN GROUPING(\"__pivot_row\") = 0 THEN coalesce(\"__pivot_row\", '(empty)') END, \
+                CASE WHEN GROUPING(\"__pivot_col\") = 0 THEN coalesce(\"__pivot_col\", '(empty)') END, \
+                CAST({value} AS DOUBLE), GROUPING(\"__pivot_row\", \"__pivot_col\") \
+         FROM (SELECT *, {r} AS \"__pivot_row\", {c} AS \"__pivot_col\" FROM {}{where_sql}) AS labelled \
+         GROUP BY GROUPING SETS ((\"__pivot_row\", \"__pivot_col\"), (\"__pivot_row\"), (\"__pivot_col\"), ()) \
+         ORDER BY 4 DESC, 1 ASC NULLS FIRST, 2 ASC NULLS FIRST LIMIT {}",
+        quote_ident(&set.name),
+        limit.saturating_add(1),
+    );
+    Ok(Summary {
+        sql,
+        params,
+        ordered: !matches!(row.edm, EdmType::String | EdmType::Boolean),
+    })
 }
 
 /// The aggregate expression, after checking the measure is a number column.

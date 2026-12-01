@@ -43,6 +43,7 @@ enum Place {
     Home,
     Table,
     Chart,
+    Pivot,
     About,
     AddData,
     Share,
@@ -102,6 +103,19 @@ const LESSONS: &[Lesson] = &[
         picture: &["Total of", "amount", "by", "region", "Draw"],
         point: 4,
         place: Place::Chart,
+        audience: Audience::Everyone,
+    },
+    Lesson {
+        id: "pivot",
+        title: "See two groupings at once",
+        steps: &[
+            "Open a dataset and choose the Pivot tab.",
+            "Choose what to add up, a column for rows and one across.",
+            "Totals cover every row. Select a row's name to see its rows.",
+        ],
+        picture: &["Sum of", "for each", "across", "Show"],
+        point: 3,
+        place: Place::Pivot,
         audience: Audience::Everyone,
     },
     Lesson {
@@ -357,6 +371,10 @@ fn try_it(
         Place::Table => format!(
             "/datasets/{}{anchor}",
             any.ok_or("There is no dataset to try it on yet.")?
+        ),
+        Place::Pivot => format!(
+            "/datasets/{}/pivot{anchor}",
+            any.clone().ok_or("There is no dataset to try it on yet.")?
         ),
         Place::Chart => {
             let name = if lesson.audience == Audience::Curator {

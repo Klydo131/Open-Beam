@@ -351,3 +351,14 @@ details.examples table { font-size: 0.85em; margin-top: 0.3rem; }
 details.examples ul { margin: 0.3rem 0; padding-left: 1.1rem; font-size: 0.9em; font-weight: 400; }
 details.query { margin: 0.8rem 0; max-width: 60rem; }
 details.query pre { margin: 0.4rem 0; padding: 0.6rem 0.8rem; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font-size: 0.82em; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Pivot: shading follows size; the number is always written. */
+table.pivot td.heat-1 { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+table.pivot td.heat-2 { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+table.pivot td.heat-3 { background: color-mix(in srgb, var(--accent) 26%, transparent); }
+table.pivot td.heat-4 { background: color-mix(in srgb, var(--accent) 38%, transparent); }
+table.pivot td.heat-5 { background: color-mix(in srgb, var(--accent) 52%, transparent); }
+table.pivot .total { font-weight: 600; }
+table.pivot .row-total { border-left: 2px solid var(--border); }
+table.pivot tfoot th, table.pivot tfoot td { border-top: 2px solid var(--border); }
+table.pivot tbody th a { color: var(--link); }

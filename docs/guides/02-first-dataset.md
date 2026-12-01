@@ -86,6 +86,20 @@ chart just the rows you are looking at.
 Bar charts show the 24 largest groups. Line charts show up to 120 points; if
 there are more, group dates by a longer period.
 
+### Two groupings at once: Pivot
+
+Select **Pivot** to see one figure for every pair of groups, as an Excel
+PivotTable or a Power BI matrix shows it: for example the sum of `amount`
+for each `region` across each month of `sold_on`.
+
+- Totals for each row, each column and everything are worked out from the
+  rows themselves, not by adding up the cells, so they are right for
+  averages, smallest and largest values too.
+- Darker cells hold larger values; the number is always written as well.
+- Select a row's name to open the rows behind it.
+- Up to 12 columns (the largest) and 200 rows are shown; the totals always
+  cover every row. A filter from the Table view still applies.
+
 ## Step 6: Use your own file
 
 1. Create a folder named `data` inside the Open Beam folder and put a CSV or

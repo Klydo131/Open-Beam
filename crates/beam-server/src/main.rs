@@ -18,6 +18,7 @@ mod model_edit;
 mod net;
 mod people;
 mod pgsql;
+mod pivot;
 mod postgres;
 mod present;
 mod review;

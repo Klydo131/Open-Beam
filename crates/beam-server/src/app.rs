@@ -168,6 +168,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/logout", post(web::logout))
         .route("/datasets/{name}", get(table::dataset))
         .route("/datasets/{name}/chart", get(chart::chart))
+        .route("/datasets/{name}/pivot", get(crate::pivot::pivot))
         .route("/datasets/{name}/present", get(crate::present::deck))
         .route("/datasets/{name}/present.xlsx", get(crate::present::workbook))
         .route("/datasets/{name}/present/{file}", get(crate::present::svg))

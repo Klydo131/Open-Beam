@@ -27,14 +27,14 @@ pub(crate) fn point_limit(ordered: bool) -> usize {
     (if ordered { MAX_POINTS } else { MAX_BARS }) as usize
 }
 
-const AGGREGATES: &[(&str, &str, Aggregate)] = &[
+pub(crate) const AGGREGATES: &[(&str, &str, Aggregate)] = &[
     ("count", "Number of rows", Aggregate::Count),
     ("sum", "Sum of", Aggregate::Sum),
     ("avg", "Average of", Aggregate::Average),
     ("min", "Smallest", Aggregate::Min),
     ("max", "Largest", Aggregate::Max),
 ];
-const BUCKETS: &[(&str, &str, Bucket)] = &[
+pub(crate) const BUCKETS: &[(&str, &str, Bucket)] = &[
     ("day", "day", Bucket::Day),
     ("month", "month", Bucket::Month),
     ("quarter", "quarter", Bucket::Quarter),
@@ -53,7 +53,7 @@ pub struct ChartQuery {
     value: Option<String>,
 }
 
-fn is_numeric(property: &Property) -> bool {
+pub(crate) fn is_numeric(property: &Property) -> bool {
     // The row number the engine adds is not a measure.
     property.name != beam_engine::ROW_KEY
         && matches!(
@@ -62,7 +62,7 @@ fn is_numeric(property: &Property) -> bool {
         )
 }
 
-fn is_date(property: &Property) -> bool {
+pub(crate) fn is_date(property: &Property) -> bool {
     matches!(property.edm, EdmType::Date | EdmType::DateTimeOffset)
 }
 

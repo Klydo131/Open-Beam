@@ -5382,3 +5382,78 @@ async fn power_bi_opens_from_a_connection_file_that_holds_no_password() {
         StatusCode::SEE_OTHER
     );
 }
+
+#[tokio::test]
+async fn a_pivot_totals_from_the_rows_not_from_the_cells() {
+    // sales: EU 10.5 (Jan) and 30.25 (Mar), US 20 (Feb), markup 40 (Apr).
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let summed = get(
+        &site,
+        "/datasets/sales/pivot?agg=sum&measure=amount&rows=region&columns=sold_on&bucket=month",
+        Some(&bob),
+    )
+    .await;
+    assert_eq!(summed.status, StatusCode::OK);
+    let body = &summed.body;
+    assert!(body.contains("Sum of amount by region and sold_on (month)"), "{body}");
+    for month in ["2024-01", "2024-02", "2024-03", "2024-04"] {
+        assert!(body.contains(&format!(">{month}</th>")), "{month}");
+    }
+    assert!(body.contains(">10.5</td>") && body.contains(">30.25</td>"));
+    // Shaded by size: the largest cell darkest, written in one class list.
+    assert!(body.contains("<td class=\"num heat-5\">40</td>"), "{body}");
+    assert!(body.contains("<td class=\"num heat-2\">10.5</td>"));
+    assert!(
+        body.contains("<td class=\"num total row-total\">40.75</td>"),
+        "EU's row total: {body}"
+    );
+    assert!(
+        body.contains("<td class=\"num total row-total\">100.75</td>"),
+        "the grand total"
+    );
+    assert!(body.contains("&lt;script&gt;") && !body.contains("<script>"));
+    // Each text row opens its own rows.
+    assert!(body.contains("href=\"/datasets/sales?column=region&amp;op=eq&amp;value=EU\""));
+    // An average's total is the average of the rows, not a sum of cells.
+    let averaged = get(
+        &site,
+        "/datasets/sales/pivot?agg=avg&measure=amount&rows=region&columns=sold_on&bucket=month",
+        Some(&bob),
+    )
+    .await
+    .body;
+    assert!(
+        averaged.contains("<td class=\"num total row-total\">20.38</td>"),
+        "EU: (10.5 + 30.25) / 2: {averaged}"
+    );
+    assert!(!averaged.contains("<td class=\"num total row-total\">40.75</td>"));
+    assert!(
+        averaged.contains("<td class=\"num total row-total\">25.19</td>"),
+        "all four rows"
+    );
+    // A filter carries over, and the same column twice is refused.
+    let filtered = get(
+        &site,
+        "/datasets/sales/pivot?rows=region&columns=sold_on&column=region&op=eq&value=EU",
+        Some(&bob),
+    )
+    .await
+    .body;
+    assert!(
+        filtered.contains("<td class=\"num total row-total\">2</td>") && !filtered.contains(">US<"),
+        "{filtered}"
+    );
+    let same = get(&site, "/datasets/sales/pivot?rows=region&columns=region", Some(&bob))
+        .await
+        .body;
+    assert!(
+        same.contains("by region and ") && !same.contains("by region and region"),
+        "{same}"
+    );
+    // The tab is on every view of a dataset.
+    assert!(get(&site, "/datasets/sales", Some(&bob))
+        .await
+        .body
+        .contains("href=\"/datasets/sales/pivot\""));
+}
