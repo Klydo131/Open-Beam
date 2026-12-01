@@ -364,6 +364,7 @@ mod tests {
             display_name: None,
             team: None,
             mode: beam_accounts::Mode::Basic,
+            scope: None,
         };
         assert!(repeats("failure", None));
         assert!(!repeats("failure", Some(&bob)));

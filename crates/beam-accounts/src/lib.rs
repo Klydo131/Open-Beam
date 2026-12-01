@@ -140,6 +140,10 @@ pub struct Account {
     /// Team, department or job title, for example "Finance".
     pub team: Option<String>,
     pub mode: Mode,
+    /// When signed in with an API token limited to some datasets, their
+    /// names; `None` for every other way in. Reading is limited to these
+    /// on top of what the account may read.
+    pub scope: Option<Vec<String>>,
 }
 
 impl Account {
@@ -197,7 +201,14 @@ pub struct ApiToken {
     pub name: String,
     pub created_at: String,
     pub last_used: Option<String>,
+    /// UTC; `None` for a token that never expires.
+    pub expires_at: Option<String>,
+    /// The datasets it may read; `None` for all the account may read.
+    pub datasets: Option<Vec<String>>,
 }
+
+/// Longest a token may last, in days.
+pub const MAX_TOKEN_DAYS: u32 = 366;
 
 /// Every token starts with this, so secret scanners and people can
 /// recognise one that was pasted somewhere it should not be.
@@ -370,6 +381,8 @@ impl Store {
             ),
             ("uploads", "drop_empty_rows", "INTEGER NOT NULL DEFAULT 0"),
             ("uploads", "drop_duplicate_rows", "INTEGER NOT NULL DEFAULT 0"),
+            ("api_tokens", "expires_at", "TEXT"),
+            ("api_tokens", "datasets", "TEXT"),
         ] {
             let existing: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
@@ -706,7 +719,36 @@ impl Store {
     /// Creates a token and returns it with its secret. The secret is not
     /// stored and cannot be shown again.
     pub fn create_token(&self, account: i64, name: &str) -> Result<(ApiToken, String), AccountError> {
+        self.create_scoped_token(account, name, None, None)
+    }
+
+    /// Creates a token that expires after `days` (never when `None`) and
+    /// reads only `datasets` (everything the account may read when `None`).
+    /// Least privilege: a leaked token reaches no more than it was made for,
+    /// and not for ever (RFC 9700).
+    pub fn create_scoped_token(
+        &self,
+        account: i64,
+        name: &str,
+        days: Option<u32>,
+        datasets: Option<&[String]>,
+    ) -> Result<(ApiToken, String), AccountError> {
         let name = clean_profile(name)?.ok_or(AccountError::InvalidProfile)?;
+        if days.is_some_and(|d| d == 0 || d > MAX_TOKEN_DAYS) {
+            return Err(AccountError::InvalidProfile);
+        }
+        let datasets = match datasets {
+            None => None,
+            Some([]) => return Err(AccountError::InvalidProfile),
+            Some(names)
+                if names
+                    .iter()
+                    .any(|n| n.is_empty() || n.len() > 128 || n.contains(char::is_control)) =>
+            {
+                return Err(AccountError::InvalidProfile)
+            }
+            Some(names) => Some(names.join("\n")),
+        };
         let secret = format!("{TOKEN_PREFIX}{}", random_token()?);
         let conn = self.conn();
         let held: i64 = conn.query_row(
@@ -717,12 +759,14 @@ impl Store {
         if held >= MAX_TOKENS {
             return Err(AccountError::TooManyTokens);
         }
+        let lasting = days.map(|d| format!("+{d} days"));
         conn.execute(
-            "INSERT INTO api_tokens (account_id, name, token_hash) VALUES (?1, ?2, ?3)",
-            params![account, name, digest(&secret)],
+            "INSERT INTO api_tokens (account_id, name, token_hash, expires_at, datasets)
+             VALUES (?1, ?2, ?3, CASE WHEN ?4 IS NULL THEN NULL ELSE datetime('now', ?4) END, ?5)",
+            params![account, name, digest(&secret), lasting, datasets],
         )?;
         let token = conn.query_row(
-            "SELECT id, account_id, name, created_at, last_used FROM api_tokens WHERE id = ?1",
+            &format!("SELECT {TOKEN_COLUMNS} FROM api_tokens WHERE id = ?1"),
             [conn.last_insert_rowid()],
             read_token,
         )?;
@@ -731,9 +775,9 @@ impl Store {
 
     pub fn tokens(&self, account: i64) -> Result<Vec<ApiToken>, AccountError> {
         let conn = self.conn();
-        let mut statement = conn.prepare(
-            "SELECT id, account_id, name, created_at, last_used FROM api_tokens WHERE account_id = ?1 ORDER BY id",
-        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT {TOKEN_COLUMNS} FROM api_tokens WHERE account_id = ?1 ORDER BY id"
+        ))?;
         let tokens = statement.query_map([account], read_token)?.collect::<Result<_, _>>()?;
         Ok(tokens)
     }
@@ -750,7 +794,8 @@ impl Store {
         Ok(())
     }
 
-    /// The active account a token belongs to. Records when it was used.
+    /// The active account a token belongs to, limited to the token's
+    /// datasets. An expired token belongs to no one. Records when it was used.
     pub fn token_account(&self, secret: &str) -> Result<Option<Account>, AccountError> {
         if !secret.starts_with(TOKEN_PREFIX) || secret.len() > 128 {
             return Ok(None);
@@ -760,16 +805,24 @@ impl Store {
         let found = conn
             .query_row(
                 &format!(
-                    "SELECT a.{columns}, t.id FROM api_tokens AS t JOIN accounts AS a ON a.id = t.account_id
-                     WHERE t.token_hash = ?1 AND a.active"
+                    "SELECT a.{columns}, t.id, t.datasets FROM api_tokens AS t JOIN accounts AS a ON a.id = t.account_id
+                     WHERE t.token_hash = ?1 AND a.active
+                       AND (t.expires_at IS NULL OR t.expires_at > datetime('now'))"
                 ),
                 [digest(secret)],
-                |row| Ok((read_account(row)?, row.get::<_, i64>(ACCOUNT_WIDTH)?)),
+                |row| {
+                    Ok((
+                        read_account(row)?,
+                        row.get::<_, i64>(ACCOUNT_WIDTH)?,
+                        row.get::<_, Option<String>>(ACCOUNT_WIDTH + 1)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((account, token_id)) = found else {
+        let Some((mut account, token_id, datasets)) = found else {
             return Ok(None);
         };
+        account.scope = datasets.map(|d| d.split('\n').map(str::to_string).collect());
         conn.execute(
             "UPDATE api_tokens SET last_used = datetime('now') WHERE id = ?1",
             [token_id],
@@ -1010,6 +1063,7 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<Account> {
         team: row.get(7)?,
         // The CHECK constraint allows only the two known modes.
         mode: Mode::parse(&row.get::<_, String>(8)?).unwrap_or(Mode::Basic),
+        scope: None,
     })
 }
 
@@ -1027,6 +1081,8 @@ fn read_upload(row: &Row<'_>) -> rusqlite::Result<Upload> {
     })
 }
 
+const TOKEN_COLUMNS: &str = "id, account_id, name, created_at, last_used, expires_at, datasets";
+
 fn read_token(row: &Row<'_>) -> rusqlite::Result<ApiToken> {
     Ok(ApiToken {
         id: row.get(0)?,
@@ -1034,6 +1090,10 @@ fn read_token(row: &Row<'_>) -> rusqlite::Result<ApiToken> {
         name: row.get(2)?,
         created_at: row.get(3)?,
         last_used: row.get(4)?,
+        expires_at: row.get(5)?,
+        datasets: row
+            .get::<_, Option<String>>(6)?
+            .map(|d| d.split('\n').map(str::to_string).collect()),
     })
 }
 
@@ -1983,6 +2043,36 @@ mod tests {
         );
         store.delete_draft(old.id).unwrap();
         assert!(matches!(store.delete_draft(old.id), Err(AccountError::UploadNotFound)));
+    }
+
+    #[test]
+    fn a_token_can_be_limited_to_some_datasets_and_runs_out() {
+        let (store, _) = store_with_admin();
+        let bob = store.create("bob", PASSWORD, Role::User).unwrap();
+        let names = vec!["sales".to_string(), "regions".to_string()];
+        let (token, secret) = store
+            .create_scoped_token(bob.id, "Report", Some(30), Some(&names))
+            .unwrap();
+        assert_eq!(token.datasets.as_deref(), Some(&names[..]));
+        assert!(token.expires_at.is_some());
+        let account = store.token_account(&secret).unwrap().unwrap();
+        assert_eq!(account.scope.as_deref(), Some(&names[..]));
+        // A token with no limits reads as the account itself.
+        let (_, open) = store.create_token(bob.id, "Everything").unwrap();
+        assert_eq!(store.token_account(&open).unwrap().unwrap().scope, None);
+        // Once its time has passed it opens nothing.
+        store
+            .conn()
+            .execute(
+                "UPDATE api_tokens SET expires_at = datetime('now', '-1 seconds') WHERE id = ?1",
+                [token.id],
+            )
+            .unwrap();
+        assert_eq!(store.token_account(&secret).unwrap(), None);
+        // Nonsense limits are refused rather than read as "no limit".
+        for (days, datasets) in [(Some(0), None), (Some(MAX_TOKEN_DAYS + 1), None), (None, Some(&[][..]))] {
+            assert!(store.create_scoped_token(bob.id, "x", days, datasets).is_err());
+        }
     }
 
     #[test]

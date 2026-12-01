@@ -112,8 +112,12 @@ Against attacks that need no account:
   passwords, but the token travels in the clear. Keep it on `127.0.0.1` or
   reach it through an encrypted tunnel.
 - **API tokens are bearer credentials.** Anyone holding a token can read what
-  its account can read until it is revoked, the account is disabled, or the
-  account is removed. Open Beam stores only a digest of each token.
+  it may read until it expires, is revoked, the account is disabled, or the
+  account is removed. A new token expires in 90 days unless its owner
+  chooses otherwise (at most a year, or never), and can be limited to some
+  datasets on every way in (RFC 9700, least privilege). Tokens made before
+  this existed never expire. Every token is read-only. Open Beam stores
+  only a digest of each token.
 - **AI assistants read data you let them read.** The MCP endpoint is
   read-only and tells the assistant to treat dataset contents as data, but an
   assistant may still be misled by text inside a dataset. Connect assistants

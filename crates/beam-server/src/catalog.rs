@@ -40,7 +40,8 @@ pub fn entity_set(dataset: &Dataset) -> EntitySet {
     }
 }
 
-/// The datasets `account` may read, in the order they were added.
+/// The datasets `account` may read, in the order they were added, and
+/// only those its token is limited to when it came with one.
 ///
 /// Fails closed: if the ownership records cannot be read, uploaded datasets
 /// are left out rather than shown to everyone.
@@ -50,6 +51,8 @@ pub fn visible(state: &AppState, account: &Account) -> Vec<Entry> {
         .engine
         .datasets()
         .iter()
+        // A token limited to some datasets reads only those, by exact name.
+        .filter(|dataset| account.scope.as_ref().is_none_or(|names| names.contains(&dataset.name)))
         .filter_map(|dataset| {
             if !dataset.uploaded {
                 return Some(Entry {

@@ -13,14 +13,24 @@ program its own and take it away without changing your password.
 
 1. Sign in and open **Settings**.
 2. Under **API tokens**, type a name that says where it will be used, such as
-   `reports script` or `assistant on my laptop`, and select **Create token**.
+   `reports script` or `assistant on my laptop`. Choose when it expires
+   (in 90 days unless you choose otherwise; "never" is there for programs
+   you cannot update), and, under **Limit to some datasets**, tick the only
+   datasets it may read, or leave them all unticked for everything you can
+   read. Select **Create token**.
 3. Copy the token now. It starts with `obt_` and is shown only once; Open
    Beam keeps only a fingerprint of it.
 
 To stop a program, select **Revoke** next to its token. Each account can hold
 up to 20 tokens, and a disabled account's tokens stop working at once.
 
-Treat a token like a password: anyone who has it can read what you can read.
+Treat a token like a password: anyone who has it can read what it may read,
+on every way in (the API, the feed, AI assistants and PostgreSQL), until it
+expires or is revoked. Give each program its own token, limited to what it
+needs, so a lost one reaches as little as possible. A limited token still
+sees the model's description of the configured datasets, which every
+account can read, but no rows outside its datasets. Tokens made before
+limits existed never expire; replace them.
 
 ## Step 2: Choose how to connect
 

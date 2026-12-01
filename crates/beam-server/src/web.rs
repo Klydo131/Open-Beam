@@ -615,7 +615,7 @@ fn tokens_section(state: &AppState, signed: &Signed, new_secret: Option<&str>) -
     html! {
         section.panel.narrow #tokens {
             h2 { "API tokens" }
-            p.hint { "For tools that connect on your behalf: the API, AI assistants, scripts. A token can read what you can read, nothing more. Send it as " code { "Authorization: Bearer <token>" } "." }
+            p.hint { "For tools that connect on your behalf: the API, AI assistants, scripts. A token can read what you can read, nothing more, and can be limited to some datasets and to a time. Send it as " code { "Authorization: Bearer <token>" } "." }
             @if let Some(secret) = new_secret {
                 div.notice.ok role="status" {
                     p { strong { "Copy your new token now." } " It will not be shown again." }
@@ -628,7 +628,9 @@ fn tokens_section(state: &AppState, signed: &Signed, new_secret: Option<&str>) -
                         li {
                             span {
                                 strong { (token.name) }
-                                span.muted { " · created " (token.created_at.get(..10).unwrap_or("")) " · " (token.last_used.as_deref().map_or("never used".to_string(), |t| format!("last used {}", t.get(..16).unwrap_or(t)))) }
+                                span.muted { " · created " (token.created_at.get(..10).unwrap_or("")) " · " (token.last_used.as_deref().map_or("never used".to_string(), |t| format!("last used {}", t.get(..16).unwrap_or(t))))
+                                    " · " (token.expires_at.as_deref().map_or("never expires".to_string(), |t| format!("expires {}", t.get(..10).unwrap_or(t)))) }
+                                span.hint { (token.datasets.as_ref().map_or("Reads every dataset you can read.".to_string(), |d| format!("Reads only {}.", d.join(", ")))) }
                             }
                             form.row method="post" action={ "/account/tokens/" (token.id) "/revoke" } {
                                 input type="hidden" name="csrf" value=(csrf);
@@ -642,34 +644,79 @@ fn tokens_section(state: &AppState, signed: &Signed, new_secret: Option<&str>) -
                 input type="hidden" name="csrf" value=(csrf);
                 label for="token_name" { "New token name" }
                 input #token_name name="name" required maxlength=(beam_accounts::MAX_PROFILE_CHARS) placeholder="for example: Claude on my laptop";
+                label for="token_days" { "Expires" }
+                select #token_days name="days" {
+                    @for (value, label) in TOKEN_LIFETIMES {
+                        option value=(value) selected[*value == "90"] { (label) }
+                    }
+                }
+                @let readable = crate::catalog::visible(state, &signed.session.account);
+                @if !readable.is_empty() {
+                    details {
+                        summary { "Limit to some datasets" }
+                        p.hint { "Tick the datasets this token may read. Leave all unticked for every dataset you can read." }
+                        @for entry in &readable {
+                            label.check { input type="checkbox" name="dataset" value=(entry.set.name); (entry.set.name) }
+                        }
+                    }
+                }
                 button type="submit" { "Create token" }
             }
         }
     }
 }
 
-#[derive(Deserialize)]
-pub struct TokenForm {
-    csrf: String,
-    name: String,
-}
+/// How long a new token may last: form value, label. A limit is the
+/// default, so a token forgotten in a script stops working by itself.
+const TOKEN_LIFETIMES: &[(&str, &str)] = &[
+    ("30", "in 30 days"),
+    ("90", "in 90 days"),
+    ("365", "in a year"),
+    ("never", "never"),
+];
 
 /// Creates a token and shows its secret once, on this response only.
-pub async fn create_token(State(state): App, headers: HeaderMap, Form(form): Form<TokenForm>) -> Response {
+pub async fn create_token(State(state): App, headers: HeaderMap, Form(pairs): Form<Vec<(String, String)>>) -> Response {
     let signed = match require_signed_in(&state, &headers) {
         Ok(signed) => signed,
         Err(response) => return response,
     };
-    if let Err(response) = check_csrf(&signed, &form.csrf) {
+    let field = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+    if let Err(response) = check_csrf(&signed, field("csrf").unwrap_or("")) {
         return response;
     }
-    let created = state.accounts.create_token(signed.session.account.id, &form.name);
+    let name = field("name").unwrap_or("");
+    let days = match field("days") {
+        Some("never") => None,
+        Some(text) if TOKEN_LIFETIMES.iter().any(|(v, _)| *v == text) => text.parse().ok(),
+        // An old form, or a tool posting it, keeps the safer default.
+        _ => Some(90),
+    };
+    // Only datasets this account can read now may be named.
+    let readable = crate::catalog::visible(&state, &signed.session.account);
+    let ticked: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "dataset")
+        .map(|(_, v)| v.clone())
+        .collect();
+    if ticked.iter().any(|n| !readable.iter().any(|e| e.set.name == *n)) {
+        return redirect("/account?error=not-found#tokens");
+    }
+    let datasets = (!ticked.is_empty()).then_some(ticked);
+    let created = state
+        .accounts
+        .create_scoped_token(signed.session.account.id, name, days, datasets.as_deref());
     crate::audit::record(
         "token_created",
         if created.is_ok() { "success" } else { "failure" },
         Some(&signed.session.account),
         None,
-        serde_json::json!({ "token_id": created.as_ref().ok().map(|(token, _)| token.id), "name": form.name }),
+        serde_json::json!({
+            "token_id": created.as_ref().ok().map(|(token, _)| token.id),
+            "name": name,
+            "expires_in_days": days,
+            "datasets": datasets,
+        }),
     );
     match created {
         Ok((_, secret)) => {

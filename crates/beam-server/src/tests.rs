@@ -5029,3 +5029,108 @@ async fn the_model_page_and_preview_suggest_improvements_without_refusing() {
     let (shown, _) = preview(&site, &ada, &csrf, SALE_AND_ITEM).await;
     assert!(shown.body.contains("Object Item has no description") && shown.body.contains("/model/apply"));
 }
+
+/// The secret shown on the page that created a token.
+fn new_secret(page: &Reply) -> String {
+    let start = page.body.find("value=\"obt_").expect("the new token is shown") + "value=\"".len();
+    page.body[start..start + 68].to_string()
+}
+
+#[tokio::test]
+async fn a_token_limited_to_one_dataset_reads_only_it_every_way_in_until_it_expires() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    // The form offers a time limit by default and the datasets bob can read.
+    let settings = get(&site, "/account", Some(&bob)).await.body;
+    assert!(
+        settings.contains("<option value=\"90\" selected>in 90 days</option>"),
+        "{settings}"
+    );
+    assert!(settings.contains("name=\"dataset\" value=\"many\""));
+    let made = submit(
+        &site,
+        &bob,
+        &csrf,
+        "/account/tokens",
+        &[("name", "Sales only"), ("days", "30"), ("dataset", "sales")],
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+    let token = new_secret(&made);
+    let listed = get(&site, "/account", Some(&bob)).await.body;
+    assert!(
+        listed.contains("Reads only sales.") && listed.contains("expires 20"),
+        "{listed}"
+    );
+
+    // REST and the data feed.
+    assert_eq!(
+        bearer(&site, "/api/v1/datasets/sales", &token).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        bearer(&site, "/api/v1/datasets/many", &token).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(bearer(&site, "/odata/sales", &token).await.status, StatusCode::OK);
+    assert_eq!(bearer(&site, "/odata/many", &token).await.status, StatusCode::NOT_FOUND);
+    let listed = bearer(&site, "/api/v1/datasets", &token).await.json();
+    let names: Vec<&str> = listed["datasets"]
+        .as_array()
+        .or(listed.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert_eq!(names, ["sales"], "{listed}");
+    // AI assistants.
+    let seen = mcp_call(&site, &token, "list_datasets", json!({})).await;
+    assert_eq!(seen["datasets"].as_array().unwrap().len(), 1, "{seen}");
+    let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "query_rows", "arguments": { "name": "many" } } });
+    assert_eq!(
+        mcp(&site, &token, message, None).await.json()["result"]["isError"],
+        true
+    );
+    // PostgreSQL clients.
+    let port = postgres_port(&site).await;
+    let client = pg_connect(port, "bob", &token).await.unwrap();
+    assert_eq!(
+        pg_text(
+            &client,
+            "SELECT table_name FROM information_schema.tables ORDER BY table_name"
+        )
+        .await,
+        vec![vec![Some("sales".into())]]
+    );
+    assert_eq!(
+        pg_code(&client.simple_query("SELECT * FROM many").await.unwrap_err()),
+        "42P01"
+    );
+
+    // A name bob cannot read is refused, not quietly dropped to "all".
+    let bob_id = site.state.accounts.find("bob").unwrap().unwrap().id;
+    let before = site.state.accounts.tokens(bob_id).unwrap().len();
+    let refused = submit(
+        &site,
+        &bob,
+        &csrf,
+        "/account/tokens",
+        &[("name", "x"), ("dataset", "nothing_here")],
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::SEE_OTHER);
+    assert_eq!(site.state.accounts.tokens(bob_id).unwrap().len(), before);
+    // Without a choice of days, a token still runs out.
+    let plain = submit(&site, &bob, &csrf, "/account/tokens", &[("name", "y")]).await;
+    assert_eq!(plain.status, StatusCode::OK);
+    assert!(site
+        .state
+        .accounts
+        .tokens(bob_id)
+        .unwrap()
+        .last()
+        .unwrap()
+        .expires_at
+        .is_some());
+    // Expiry itself is checked where tokens are looked up, in beam-accounts.
+}
