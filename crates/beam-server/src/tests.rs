@@ -5548,3 +5548,80 @@ async fn a_calculated_column_works_in_every_view_and_reaches_nothing_else() {
         .body
         .contains("Calculated columns"));
 }
+
+#[tokio::test]
+async fn values_show_as_shares_and_running_totals_only_where_they_add_up() {
+    // sales: EU 10.5 + 30.25, US 20, markup 40; 100.75 in all.
+    let site = site(false, 100);
+    let (ada, _) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let share = get(
+        &site,
+        "/datasets/sales/chart?agg=sum&measure=amount&group=region&show=share",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(share.contains("% of all: sum of amount by region"), "{share}");
+    for figure in [">40.45</td>", ">19.85</td>", ">39.7</td>", ">40.75</td>"] {
+        assert!(share.contains(figure), "{figure}: {share}");
+    }
+    assert!(!share.contains("Save as a verified question"), "saved only from values");
+    let running = get(
+        &site,
+        "/datasets/sales/chart?group=sold_on&bucket=month&show=running",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(running.contains("Running total: number of rows"));
+    assert!(
+        running.contains("<td>2024-04</td><td class=\"num\">1</td><td class=\"num\">4</td>"),
+        "{running}"
+    );
+    // An average has no share; the values stay and the page says why.
+    let averaged = get(
+        &site,
+        "/datasets/sales/chart?agg=avg&measure=amount&group=region&show=share",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(averaged.contains("Average of amount by region") && averaged.contains("add up to a total"));
+
+    let pivot = |show: &str| {
+        let site = &site;
+        let ada = ada.clone();
+        let uri = format!(
+            "/datasets/sales/pivot?agg=sum&measure=amount&rows=region&columns=sold_on&bucket=month&show={show}"
+        );
+        async move { get(site, &uri, Some(&ada)).await.body }
+    };
+    let by_row = pivot("row").await;
+    assert!(
+        by_row.contains(">25.77%</td>") && by_row.contains(">74.23%</td>"),
+        "EU's months: {by_row}"
+    );
+    assert!(
+        by_row.contains("<td class=\"num total\">10.42%</td>"),
+        "January's share of everything"
+    );
+    assert!(by_row.contains("<td class=\"num total row-total\">100%</td>"));
+    let by_column = pivot("column").await;
+    assert!(
+        by_column.contains("<td class=\"num total row-total\">40.45%</td>"),
+        "EU's share of everything: {by_column}"
+    );
+    let of_all = pivot("total").await;
+    assert!(
+        of_all.contains(">10.42%</td>") && of_all.contains(">30.02%</td>"),
+        "{of_all}"
+    );
+    let avg = get(
+        &site,
+        "/datasets/sales/pivot?agg=avg&measure=amount&rows=region&columns=sold_on&show=row",
+        Some(&ada),
+    )
+    .await
+    .body;
+    assert!(avg.contains("Shares are shown for counts and sums") && !avg.contains("%</td>"));
+}

@@ -79,6 +79,12 @@ Select **Chart** above the table.
 
 ![A bar chart of units sold by product, with the same figures in a table below](../images/screens/chart.png)
 
+**values as** shows each figure as it is, as a **% of total** of every
+row (not only the groups drawn), or, for dates and numbers, as a
+**running total**. The table under the chart lists both the figure and
+how it is shown. These are offered for counts and sums only, and a
+verified question is saved from the plain values.
+
 The figures behind the chart are listed underneath it. A filter you set on
 the Table view still applies when you switch to the Chart view, so you can
 chart just the rows you are looking at.
@@ -122,6 +128,10 @@ for each `region` across each month of `sold_on`.
   averages, smallest and largest values too.
 - Darker cells hold larger values; the number is always written as well.
 - Select a row's name to open the rows behind it.
+- **as** shows each figure as it is, or as a share: **% of row**, **% of
+  column** or **% of grand total**, following Excel's rules (in % of row,
+  every row's total is 100%). Shares are offered for counts and sums,
+  which add up; a share of an average would mean nothing.
 - Up to 12 columns (the largest) and 200 rows are shown; the totals always
   cover every row. A filter from the Table view still applies.
 

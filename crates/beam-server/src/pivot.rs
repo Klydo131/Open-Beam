@@ -39,6 +39,7 @@ pub struct PivotQuery {
     agg: Option<String>,
     measure: Option<String>,
     bucket: Option<String>,
+    show: Option<String>,
     column: Option<String>,
     op: Option<String>,
     value: Option<String>,
@@ -56,6 +57,26 @@ fn ordered_labels(totals: &[(String, f64)], natural: bool) -> Vec<String> {
         labels.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then(a.0.cmp(&b.0)));
     }
     labels.into_iter().map(|(label, _)| label).collect()
+}
+
+/// How a pivot's figures are shown, as in Excel's "Show Values As".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Show {
+    Value,
+    /// Each figure as a share of its row's total.
+    Row,
+    /// Each figure as a share of its column's total.
+    Column,
+    /// Each figure as a share of everything.
+    Total,
+}
+
+/// `part` as a percentage of `whole`, when both are known and whole is not 0.
+fn share(part: Option<f64>, whole: Option<f64>) -> Option<f64> {
+    match (part, whole) {
+        (Some(p), Some(w)) if w != 0.0 => Some(p / w * 100.0),
+        _ => None,
+    }
 }
 
 /// One of five shades for a value, by its size against the largest.
@@ -136,6 +157,14 @@ pub async fn pivot(
         aggregate = &AGGREGATES[0];
     }
     let counting = aggregate.2 == Aggregate::Count;
+    // Only counts and sums add up, so only they have shares.
+    let adds_up = matches!(aggregate.2, Aggregate::Count | Aggregate::Sum);
+    let show = match query.show.as_deref() {
+        Some("row") if adds_up => Show::Row,
+        Some("column") if adds_up => Show::Column,
+        Some("total") if adds_up => Show::Total,
+        _ => Show::Value,
+    };
 
     let filter_value = query.value.as_deref().unwrap_or("").trim().to_string();
     let op = query.op.clone().unwrap_or_default();
@@ -197,13 +226,51 @@ pub async fn pivot(
     let more_columns = column_labels.len().saturating_sub(MAX_COLUMNS);
     row_labels.truncate(MAX_ROWS);
     column_labels.truncate(MAX_COLUMNS);
-    let largest = cells
+    let raw_cell = |row: &str, col: &str| cells.iter().find(|c| c.0 == row && c.1 == col).map(|c| c.2);
+    let total_of = |list: &[(String, f64)], label: &str| list.iter().find(|t| t.0 == label).map(|t| t.1);
+    // Excel's rules: in "% of row" every row total is 100% and a column's
+    // total is its share of everything; "% of column" the other way round.
+    let cell = |row: &str, col: &str| -> Option<f64> {
+        let v = raw_cell(row, col);
+        match show {
+            Show::Value => v,
+            Show::Row => share(v, total_of(&row_totals, row)),
+            Show::Column => share(v, total_of(&column_totals, col)),
+            Show::Total => share(v, grand),
+        }
+    };
+    let row_total = |row: &str| -> Option<f64> {
+        let v = total_of(&row_totals, row);
+        match show {
+            Show::Value => v,
+            Show::Row => share(v, v),
+            Show::Column | Show::Total => share(v, grand),
+        }
+    };
+    let column_total = |col: &str| -> Option<f64> {
+        let v = total_of(&column_totals, col);
+        match show {
+            Show::Value => v,
+            Show::Column => share(v, v),
+            Show::Row | Show::Total => share(v, grand),
+        }
+    };
+    let grand_shown = match show {
+        Show::Value => grand,
+        _ => share(grand, grand),
+    };
+    let text = |v: Option<f64>| match (v, show) {
+        (None, _) => "—".to_string(),
+        (Some(v), Show::Value) => format_number(v),
+        (Some(v), _) => format!("{}%", format_number(v)),
+    };
+    let largest = row_labels
         .iter()
-        .map(|c| c.2.abs())
+        .flat_map(|r| column_labels.iter().map(move |c| (r, c)))
+        .filter_map(|(r, c)| cell(r, c))
+        .map(f64::abs)
         .filter(|v| v.is_finite())
         .fold(0.0, f64::max);
-    let cell = |row: &str, col: &str| cells.iter().find(|c| c.0 == row && c.1 == col).map(|c| c.2);
-    let total_of = |list: &[(String, f64)], label: &str| list.iter().find(|t| t.0 == label).map(|t| t.1);
     let what = match (counting, measure) {
         (false, Some(m)) => format!("{} {}", aggregate.1, m.name),
         _ => "Number of rows".to_string(),
@@ -265,7 +332,17 @@ pub async fn pivot(
                     @for (code, label, _) in BUCKETS { option value=(code) selected[*code == bucket.0] { (label) } }
                 }
             }
+            label for="show" { "as" }
+            select #show name="show" {
+                option value="value" selected[show == Show::Value] { "values" }
+                option value="row" selected[show == Show::Row] { "% of row" }
+                option value="column" selected[show == Show::Column] { "% of column" }
+                option value="total" selected[show == Show::Total] { "% of grand total" }
+            }
             button type="submit" { "Show" }
+        }
+        @if query.show.as_deref().is_some_and(|s| s != "value") && show == Show::Value {
+            p.hint { "Shares are shown for counts and sums, which add up to a total." }
         }
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
         @if !row_labels.is_empty() {
@@ -296,18 +373,18 @@ pub async fn pivot(
                                 }
                                 @for col in &column_labels {
                                     @match cell(row, col) {
-                                        Some(v) => td class={ "num " (shade(v, largest)) } { (format_number(v)) },
+                                        Some(v) => td class={ "num " (shade(v, largest)) } { (text(Some(v))) },
                                         None => td.num.null { "—" },
                                     }
                                 }
-                                td.num.total.row-total { (total_of(&row_totals, row).map_or("—".into(), format_number)) }
+                                td.num.total.row-total { (text(row_total(row))) }
                             }
                         }
                     }
                     tfoot { tr {
                         th scope="row" { "Total" }
-                        @for col in &column_labels { td.num.total { (total_of(&column_totals, col).map_or("—".into(), format_number)) } }
-                        td.num.total.row-total { (grand.map_or("—".into(), format_number)) }
+                        @for col in &column_labels { td.num.total { (text(column_total(col))) } }
+                        td.num.total.row-total { (text(grand_shown)) }
                     } }
                 } }
                 p.hint { "Totals are worked out from the rows, not by adding up the cells, so they are right for averages, smallest and largest values too. Darker cells hold larger values. Select a row's name to see its rows." }

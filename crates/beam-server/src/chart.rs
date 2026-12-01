@@ -48,6 +48,7 @@ pub struct ChartQuery {
     measure: Option<String>,
     bucket: Option<String>,
     kind: Option<String>,
+    show: Option<String>,
     column: Option<String>,
     op: Option<String>,
     value: Option<String>,
@@ -297,16 +298,65 @@ pub async fn chart(
         Some("bar") => false,
         _ => ordered,
     };
+    // "Show values as", as in Excel: a share of the total, or a running
+    // total. Only counts and sums add up to a total; a share of an average
+    // means nothing, so those keep their values.
+    let adds_up = matches!(aggregate.2, Aggregate::Count | Aggregate::Sum);
+    let show = match query.show.as_deref() {
+        Some("share") if adds_up => Show::Share,
+        Some("running") if adds_up && ordered => Show::Running,
+        _ => Show::Value,
+    };
+    let raw = points.clone();
+    match show {
+        Show::Value => {}
+        Show::Share => {
+            // Of every row, not only the groups drawn.
+            let planned = beam_odata::plan_total(
+                set,
+                measure.map(|p| p.name.as_str()).filter(|_| !counting),
+                aggregate.2,
+                filter_text.as_deref(),
+            );
+            let total = match planned {
+                Ok(p) => feed::run(&state, p.sql, &p.params, 1)
+                    .await
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| r[0].as_f64())),
+                Err(_) => None,
+            };
+            match total {
+                Some(total) if total != 0.0 => {
+                    for point in &mut points {
+                        point.1 = point.1 / total * 100.0;
+                    }
+                }
+                _ => problem = Some("The total is zero or could not be worked out, so shares cannot be shown."),
+            }
+        }
+        Show::Running => {
+            let mut sum = 0.0;
+            for point in &mut points {
+                sum += point.1;
+                point.1 = sum;
+            }
+        }
+    }
     let what = match (counting, measure) {
         (false, Some(measure)) => format!("{} {}", aggregate.1, measure.name),
         _ => "Number of rows".to_string(),
+    };
+    let shown_as = match show {
+        Show::Value => what.clone(),
+        Show::Share => format!("% of all: {}", what.to_lowercase()),
+        Show::Running => format!("Running total: {}", what.to_lowercase()),
     };
     let by = if is_date(group) {
         format!("{} ({})", group.name, bucket.1)
     } else {
         group.name.clone()
     };
-    let title = format!("{what} by {by}");
+    let title = format!("{shown_as} by {by}");
     let curator = crate::curate::can_curate(&signed.session.account, &entry);
     let measure_name = measure
         .map(|m| m.name.clone())
@@ -355,10 +405,19 @@ pub async fn chart(
                 option value="bar" selected[!as_line] { "bars" }
                 option value="line" selected[as_line] { "a line" }
             }
+            label for="show" { "values as" }
+            select #show name="show" {
+                option value="value" selected[show == Show::Value] { "values" }
+                option value="share" selected[show == Show::Share] { "% of total" }
+                @if ordered { option value="running" selected[show == Show::Running] { "running total" } }
+            }
             button type="submit" { "Draw" }
         }
-        @if !carried.is_empty() {
-            p.hint { "Only rows where " strong { (carried[0].1) } " matches the filter set on the Table view are included." }
+        @if let (Some(column), true) = (filter_column, filter_text.is_some()) {
+            p.hint { "Only rows where " strong { (column.name) } " matches the filter set on the Table view are included." }
+        }
+        @if query.show.as_deref().is_some_and(|s| s != "value") && show == Show::Value {
+            p.hint { "Shares and running totals are shown for counts and sums, which add up to a total; running totals also need groups in order, such as dates." }
         }
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
         @if points.is_empty() {
@@ -373,12 +432,18 @@ pub async fn chart(
             }
             div.tablewrap {
                 table {
-                    thead { tr { th { (by) } th.num { (what) } } }
-                    tbody { @for (label, value) in &points { tr { td { (label) } td.num { (format_number(*value)) } } } }
+                    thead { tr { th { (by) } th.num { (what) } @if show != Show::Value { th.num { (shown_as) } } } }
+                    tbody { @for ((label, value), (_, raw)) in points.iter().zip(&raw) {
+                        tr { td { (label) }
+                            td.num { (format_number(*raw)) }
+                            @if show != Show::Value { td.num { (format_number(*value)) } }
+                        }
+                    } }
                 }
             }
             @if let Some(ran) = &ran { (ran) }
-            @if curator && problem.is_none() {
+            // A verified question keeps the values; it is saved from that view.
+            @if curator && problem.is_none() && show == Show::Value {
                 (crate::curate::save_question_form(set, &signed.session.csrf, &current, &title))
             }
         }
@@ -387,6 +452,14 @@ pub async fn chart(
         StatusCode::OK,
         layout(&format!("{} chart", set.name), Some(&signed), body),
     )
+}
+
+/// How a chart's values are shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Show {
+    Value,
+    Share,
+    Running,
 }
 
 #[cfg(test)]
