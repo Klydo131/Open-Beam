@@ -86,6 +86,31 @@ chart just the rows you are looking at.
 Bar charts show the 24 largest groups. Line charts show up to 120 points; if
 there are more, group dates by a longer period.
 
+### Calculated columns
+
+Open **Calculated columns** above a table to add a column worked out by a
+formula, as in Excel or Google Sheets: name it (`with_tax`), write the
+formula (`amount * 1.12`), and select **Add column**. It can then be
+sorted, filtered, charted, put in a Pivot and downloaded like any other.
+
+- Operators: `+ - * /`, `&` to join text, and `= <> < > <= >=` to compare.
+- Functions: `IF`, `AND`, `OR`, `NOT`, `ISBLANK`, `ROUND`, `ABS`, `MIN`,
+  `MAX`, `YEAR`, `MONTH`, `DAY`, `UPPER`, `LOWER`, `TRIM`, `LEN`, `LEFT`,
+  `RIGHT`. Text goes in double quotes: `IF(region = "EU", amount, 0)`.
+  A column name may also be written in brackets, as in Excel tables: `[amount]`.
+- A date plus a number is that many days later; one date minus another is
+  the number of days between them.
+- Unlike a spreadsheet, an empty value stays empty rather than counting as
+  0, so missing data never turns quietly into zeros in a total. Write
+  `IF(ISBLANK(amount), 0, amount)` when you do want a zero. Dividing by
+  zero gives an empty value.
+- Up to three per view. The columns live in the page's address, so a
+  bookmark or a link to a colleague keeps them. A downloaded workbook's
+  About sheet lists each one's formula.
+- A formula can only read the row it is on. It is checked before it runs:
+  a name that is not a column, or a value of the wrong kind, is explained
+  instead.
+
 ### Two groupings at once: Pivot
 
 Select **Pivot** to see one figure for every pair of groups, as an Excel

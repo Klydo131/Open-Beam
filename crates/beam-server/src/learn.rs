@@ -106,6 +106,19 @@ const LESSONS: &[Lesson] = &[
         audience: Audience::Everyone,
     },
     Lesson {
+        id: "formula",
+        title: "Add a column worked out by a formula",
+        steps: &[
+            "Open a dataset and open “Calculated columns” above the table.",
+            "Name the column and write a formula, such as amount * 1.12.",
+            "Select Add column. Sort, filter, chart or download it like any other.",
+        ],
+        picture: &["New column", "=", "amount * 1.12", "Add column"],
+        point: 3,
+        place: Place::Table,
+        audience: Audience::Everyone,
+    },
+    Lesson {
         id: "pivot",
         title: "See two groupings at once",
         steps: &[

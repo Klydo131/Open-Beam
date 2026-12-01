@@ -194,6 +194,7 @@ pub async fn chart(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(query): Query<ChartQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Response {
     let signed = match require_signed_in(&state, &headers) {
@@ -207,7 +208,13 @@ pub async fn chart(
             "There is no dataset with that name.",
         );
     };
-    let set = &entry.set;
+    // Calculated columns from the Table view can be charted like any other.
+    let calc = table::TableQuery::from_pairs(&pairs);
+    let calculated = match calc.calculated(&entry.set) {
+        Ok(set) => set,
+        Err(why) => return web::message_page(StatusCode::BAD_REQUEST, "That column cannot be made", &why),
+    };
+    let set = &calculated;
 
     // Every choice falls back to something that works, so a chart always appears.
     let group = query
@@ -251,6 +258,7 @@ pub async fn chart(
         }
     }
 
+    carried.extend(calc.calc_pairs());
     let ordered = !matches!(group.edm, EdmType::String | EdmType::Boolean);
     let limit = if ordered { MAX_POINTS } else { MAX_BARS };
     let planned = beam_odata::plan_summary(

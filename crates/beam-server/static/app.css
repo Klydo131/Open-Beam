@@ -362,3 +362,4 @@ table.pivot .total { font-weight: 600; }
 table.pivot .row-total { border-left: 2px solid var(--border); }
 table.pivot tfoot th, table.pivot tfoot td { border-top: 2px solid var(--border); }
 table.pivot tbody th a { color: var(--link); }
+.hint code { white-space: nowrap; }

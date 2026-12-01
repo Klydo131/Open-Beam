@@ -415,6 +415,7 @@ mod tests {
                 p("amount", EdmType::Double),
                 p("sold_on", EdmType::Date),
             ],
+            source: None,
         }
     }
 

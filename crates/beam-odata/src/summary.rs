@@ -67,7 +67,7 @@ pub fn plan_summary(
     let sql = format!(
         "SELECT coalesce({label}, '(empty)') AS \"label\", CAST({value} AS DOUBLE) AS \"value\" \
          FROM {}{where_sql} GROUP BY 1 ORDER BY {order} LIMIT {}",
-        quote_ident(&set.name),
+        set.from_sql(),
         limit.saturating_add(1),
     );
     Ok(Summary { sql, params, ordered })
@@ -124,7 +124,7 @@ pub fn plan_crosstab(
          FROM (SELECT *, {r} AS \"__pivot_row\", {c} AS \"__pivot_col\" FROM {}{where_sql}) AS labelled \
          GROUP BY GROUPING SETS ((\"__pivot_row\", \"__pivot_col\"), (\"__pivot_row\"), (\"__pivot_col\"), ()) \
          ORDER BY 4 DESC, 1 ASC NULLS FIRST, 2 ASC NULLS FIRST LIMIT {}",
-        quote_ident(&set.name),
+        set.from_sql(),
         limit.saturating_add(1),
     );
     Ok(Summary {
@@ -180,7 +180,7 @@ pub fn plan_total(
     let where_sql = where_sql(set, filter_text, &mut params)?;
     let sql = format!(
         "SELECT CAST({value} AS DOUBLE) AS \"value\" FROM {}{where_sql}",
-        quote_ident(&set.name)
+        set.from_sql()
     );
     Ok(Summary {
         sql,
@@ -237,7 +237,7 @@ pub fn plan_profile(set: &EntitySet, columns: &[&str]) -> Result<Summary, QueryE
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let table = quote_ident(&set.name);
+    let table = set.from_sql();
     Ok(Summary {
         sql: format!(
             "WITH q AS (SELECT {quartiles} FROM {table}) \
@@ -260,7 +260,7 @@ pub fn plan_key_check(set: &EntitySet, key: &str) -> Result<Summary, QueryError>
         sql: format!(
             "SELECT CAST(count(*) AS DOUBLE), CAST(count(DISTINCT {k}) AS DOUBLE), \
              CAST(count(*) FILTER (WHERE {k} IS NULL) AS DOUBLE) FROM {}",
-            quote_ident(&set.name)
+            set.from_sql()
         ),
         params: Vec::new(),
         ordered: false,
@@ -280,8 +280,8 @@ pub fn plan_link_check(from: &EntitySet, column: &str, to: &EntitySet, key: &str
              CAST(count(*) FILTER (WHERE t.{k} IS NULL) AS DOUBLE) \
              FROM (SELECT {c} AS v FROM {} WHERE {c} IS NOT NULL) f \
              LEFT JOIN (SELECT DISTINCT {k} FROM {}) t ON f.v = t.{k}",
-            quote_ident(&from.name),
-            quote_ident(&to.name)
+            from.from_sql(),
+            to.from_sql()
         ),
         params: Vec::new(),
         ordered: false,
@@ -317,7 +317,7 @@ pub fn plan_rule(set: &EntitySet, column: &str, check: &RuleCheck) -> Result<Sum
     Ok(Summary {
         sql: format!(
             "SELECT CAST(count(*) AS DOUBLE), CAST({breaking} AS DOUBLE) FROM {}",
-            quote_ident(&set.name)
+            set.from_sql()
         ),
         params,
         ordered: false,
@@ -343,7 +343,7 @@ pub fn plan_rule_breakers(
     Ok(Summary {
         sql: format!(
             "SELECT CAST({key} AS VARCHAR), CAST({c} AS VARCHAR) FROM {} WHERE {breaks} ORDER BY {key} LIMIT {limit}",
-            quote_ident(&set.name)
+            set.from_sql()
         ),
         params,
         ordered: true,
@@ -367,7 +367,7 @@ fn breaking_condition(set: &EntitySet, column: &str, check: &RuleCheck) -> Resul
         // as the values beyond the first of each.
         RuleCheck::Unique => format!(
             "{c} IN (SELECT {c} FROM {} WHERE {c} IS NOT NULL GROUP BY {c} HAVING count(*) > 1)",
-            quote_ident(&set.name)
+            set.from_sql()
         ),
         RuleCheck::Between { min, max } => {
             if !numeric || (min.is_none() && max.is_none()) {
@@ -431,7 +431,7 @@ pub fn plan_repeats(set: &EntitySet, keys: &[&str], filter_text: Option<&str>) -
     let sql = format!(
         "SELECT CAST(count(*) AS DOUBLE) AS \"groups\", CAST(coalesce(sum(n - 1), 0) AS DOUBLE) AS \"extra\" \
          FROM (SELECT count(*) AS n FROM {}{where_all} GROUP BY {} HAVING count(*) > 1)",
-        quote_ident(&set.name),
+        set.from_sql(),
         idents.join(", ")
     );
     Ok(Summary {
@@ -460,6 +460,7 @@ mod tests {
                 p("units", EdmType::Int32),
                 p("sold_on", EdmType::Date),
             ],
+            source: None,
         }
     }
 

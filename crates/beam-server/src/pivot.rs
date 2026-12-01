@@ -77,6 +77,7 @@ pub async fn pivot(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(query): Query<PivotQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> Response {
     let signed = match require_signed_in(&state, &headers) {
@@ -90,7 +91,13 @@ pub async fn pivot(
             "There is no dataset with that name.",
         );
     };
-    let set = &entry.set;
+    // Calculated columns from the Table view can be charted like any other.
+    let calc = table::TableQuery::from_pairs(&pairs);
+    let calculated = match calc.calculated(&entry.set) {
+        Ok(set) => set,
+        Err(why) => return web::message_page(StatusCode::BAD_REQUEST, "That column cannot be made", &why),
+    };
+    let set = &calculated;
     let groupable: Vec<&Property> = set
         .properties
         .iter()
@@ -217,7 +224,7 @@ pub async fn pivot(
             format!("/datasets/{}?{}", set.name, q.finish())
         })
     };
-    let carried: Vec<(&str, &str)> = match (filter_column, filter_text.is_some()) {
+    let mut carried: Vec<(&str, &str)> = match (filter_column, filter_text.is_some()) {
         (Some(p), true) => vec![
             ("column", p.name.as_str()),
             ("op", op.as_str()),
@@ -225,6 +232,7 @@ pub async fn pivot(
         ],
         _ => Vec::new(),
     };
+    carried.extend(calc.calc_pairs());
 
     let body = html! {
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }

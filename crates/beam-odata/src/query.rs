@@ -121,7 +121,7 @@ pub fn plan(set: &EntitySet, options: &[(String, String)], max_page_size: u64) -
 
     let page_size = top.map_or(max_page_size, |t| t.min(max_page_size));
     let select_list: Vec<String> = columns.iter().map(output_expr).collect();
-    let from = quote_ident(&set.name);
+    let from = set.from_sql();
     let rows_sql = format!(
         "SELECT {} FROM {from}{where_sql} ORDER BY {} LIMIT {} OFFSET {skip}",
         select_list.join(", "),
@@ -183,6 +183,7 @@ mod tests {
                 p("region", EdmType::String),
                 p("sold_on", EdmType::Date),
             ],
+            source: None,
         }
     }
 

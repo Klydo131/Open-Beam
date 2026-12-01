@@ -87,6 +87,7 @@ mod tests {
                     },
                 },
             ],
+            source: None,
         };
         let xml = metadata_xml(std::slice::from_ref(&set));
         assert!(xml.contains("<EntityType Name=\"sales\">"));

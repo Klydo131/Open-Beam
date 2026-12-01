@@ -289,8 +289,12 @@ async fn export(
             "There is no dataset with that name.",
         );
     };
-    let set = &entry.set;
     let query = TableQuery::from_pairs(&pairs);
+    let calculated = match query.calculated(&entry.set) {
+        Ok(set) => set,
+        Err(why) => return message_page(StatusCode::BAD_REQUEST, "Nothing to download", &why),
+    };
+    let set = &calculated;
     let view = table::view(set, &query);
     if let Some(problem) = view.problem {
         return message_page(StatusCode::BAD_REQUEST, "Nothing to download", problem);
@@ -354,6 +358,12 @@ async fn export(
             .iter()
             .filter(|n| !n.column.is_empty())
             .map(|n| (n.column.clone(), n.text.clone()))
+            .chain(
+                query
+                    .calc
+                    .iter()
+                    .map(|(name, formula)| (name.clone(), format!("Calculated: {formula}"))),
+            )
             .collect(),
     };
     let built = tokio::task::spawn_blocking(move || match kind {

@@ -719,6 +719,7 @@ column = "id"
                     edm: beam_odata::EdmType::Int64,
                 })
                 .collect(),
+            source: None,
         };
         let sets = [set("items", &["id"]), set("sales", &["order_id", "other_id"])];
         let old = model::parse(text, &sets).unwrap();

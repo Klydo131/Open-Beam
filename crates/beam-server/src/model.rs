@@ -1278,6 +1278,7 @@ mod tests {
                     edm: *edm,
                 })
                 .collect(),
+            source: None,
         }
     }
 

@@ -51,7 +51,12 @@ pub struct TableQuery {
     pub op: Option<String>,
     pub value: Option<String>,
     pub cols: Vec<String>,
+    /// Calculated columns: `(name, formula)`, in order.
+    pub calc: Vec<(String, String)>,
 }
+
+/// Most calculated columns one view may add.
+pub const MAX_CALCULATED: usize = 3;
 
 impl TableQuery {
     pub fn from_pairs(pairs: &[(String, String)]) -> Self {
@@ -68,7 +73,34 @@ impl TableQuery {
                 _ => {}
             }
         }
+        // Each `calc_name` pairs with the `calc` after it.
+        let names = pairs
+            .iter()
+            .filter(|(k, _)| k == "calc_name")
+            .map(|(_, v)| v.trim().to_string());
+        let formulas = pairs.iter().filter(|(k, _)| k == "calc").map(|(_, v)| v.clone());
+        query.calc = names
+            .zip(formulas)
+            .filter(|(name, formula)| !name.is_empty() && !formula.trim().is_empty())
+            .take(MAX_CALCULATED + 1)
+            .collect();
         query
+    }
+
+    /// `set` with this view's calculated columns, or why they cannot be made.
+    pub fn calculated(&self, set: &EntitySet) -> Result<EntitySet, String> {
+        if self.calc.len() > MAX_CALCULATED {
+            return Err(format!("A view may add at most {MAX_CALCULATED} calculated columns."));
+        }
+        set.with_calculated(&self.calc)
+    }
+
+    /// The calculated columns as address pairs, to carry into links.
+    pub fn calc_pairs(&self) -> Vec<(&str, &str)> {
+        self.calc
+            .iter()
+            .flat_map(|(name, formula)| [("calc_name", name.as_str()), ("calc", formula.as_str())])
+            .collect()
     }
 }
 
@@ -207,6 +239,9 @@ pub fn view_query(query: &TableQuery, page: u64, sort: Option<(&str, &str)>) -> 
     for column in &query.cols {
         link.append_pair("cols", column);
     }
+    for (key, value) in query.calc_pairs() {
+        link.append_pair(key, value);
+    }
     if page > 1 {
         link.append_pair("page", &page.to_string());
     }
@@ -223,6 +258,62 @@ fn with_query(path: &str, query: &str) -> String {
 
 fn table_link(set: &EntitySet, query: &TableQuery, page: u64, sort: Option<(&str, &str)>) -> String {
     with_query(&format!("/datasets/{}", set.name), &view_query(query, page, sort))
+}
+
+/// The form that adds a calculated column, and the ones already added.
+/// Everything else on screen is carried in hidden fields, so adding a
+/// column keeps the filter, sort and column choice.
+fn calculated_columns(set: &EntitySet, query: &TableQuery, view: &View, problem: Option<&str>) -> Markup {
+    let without = |index: usize| {
+        let mut kept = query.clone();
+        kept.calc.remove(index);
+        kept.cols.retain(|c| *c != query.calc[index].0);
+        table_link(set, &kept, 1, None)
+    };
+    let direction = if view.descending { "desc" } else { "asc" };
+    html! {
+        (crate::learn::spot("formula", "name the new column, write a formula such as amount * 1.12, then Add column."))
+        details.panel.tools open[problem.is_some() || !query.calc.is_empty()] {
+            summary { "Calculated columns" }
+            @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
+            @if !query.calc.is_empty() {
+                ul.calculated {
+                    @for (index, (name, formula)) in query.calc.iter().enumerate() {
+                        li { strong { (name) } " = " code { (formula) } " " a href=(without(index)) { "Remove" } }
+                    }
+                }
+            }
+            @if query.calc.len() < MAX_CALCULATED {
+                form.filter method="get" action={ "/datasets/" (set.name) } {
+                    @if let Some(column) = view.sort {
+                        input type="hidden" name="sort" value=(column);
+                        input type="hidden" name="dir" value=(direction);
+                    }
+                    @if let (Some(column), true) = (view.filter_column, view.filter.is_some()) {
+                        input type="hidden" name="column" value=(column.name);
+                        input type="hidden" name="op" value=(view.op);
+                        input type="hidden" name="value" value=(view.value);
+                    }
+                    @for column in &query.cols { input type="hidden" name="cols" value=(column); }
+                    @for (key, value) in query.calc_pairs() { input type="hidden" name=(key) value=(value); }
+                    label for="calc_name" { "New column" }
+                    input #calc_name name="calc_name" required maxlength="64" placeholder="with_tax" pattern="[A-Za-z_][A-Za-z0-9_]*";
+                    label for="calc" { "=" }
+                    input #calc name="calc" required maxlength=(beam_odata::formula::MAX_LENGTH) placeholder="amount * 1.12";
+                    button type="submit" { "Add column" }
+                }
+            }
+            p.hint {
+                "Formulas work as in Excel and Google Sheets: + - * /, & to join text, = <> < > <= >= to compare, and "
+                code { "IF" } ", " code { "AND" } ", " code { "OR" } ", " code { "NOT" } ", " code { "ISBLANK" } ", "
+                code { "ROUND" } ", " code { "ABS" } ", " code { "MIN" } ", " code { "MAX" } ", "
+                code { "YEAR" } ", " code { "MONTH" } ", " code { "DAY" } ", "
+                code { "UPPER" } ", " code { "LOWER" } ", " code { "TRIM" } ", " code { "LEN" } ", " code { "LEFT" } ", " code { "RIGHT" } ". "
+                "Text goes in double quotes. Unlike a spreadsheet, an empty value stays empty rather than counting as 0, and dividing by zero gives an empty value. "
+                "The column lasts as long as this address: bookmark it, download it, or chart it."
+            }
+        }
+    }
 }
 
 /// Groups a run of digits in threes: `1234567` becomes `1,234,567`.
@@ -377,8 +468,12 @@ pub async fn dataset(
             "There is no dataset with that name.",
         );
     };
-    let set = &entry.set;
     let query = TableQuery::from_pairs(&pairs);
+    let (calculated, calc_problem) = match query.calculated(&entry.set) {
+        Ok(set) => (set, None),
+        Err(why) => (entry.set.clone(), Some(why)),
+    };
+    let set = &calculated;
     let view = view(set, &query);
     let advanced = signed.session.account.mode == Mode::Advanced;
 
@@ -428,7 +523,7 @@ pub async fn dataset(
     let has_next = page_number * PAGE_ROWS < total;
     let filtered = view.filter.is_some();
     // The Chart view keeps the filter chosen here.
-    let carried: Vec<(&str, &str)> = match (view.filter_column, filtered) {
+    let mut carried: Vec<(&str, &str)> = match (view.filter_column, filtered) {
         (Some(property), true) => vec![
             ("column", property.name.as_str()),
             ("op", view.op),
@@ -436,6 +531,9 @@ pub async fn dataset(
         ],
         _ => Vec::new(),
     };
+    if calc_problem.is_none() {
+        carried.extend(query.calc_pairs());
+    }
     let here = view_query(&query, 1, None);
     let feed_url = with_query(&format!("{}/odata/{}", feed::base_url(&state, &headers), set.name), &{
         let mut feed_query = form_urlencoded::Serializer::new(String::new());
@@ -447,6 +545,7 @@ pub async fn dataset(
     let direction = |descending: bool| if descending { "desc" } else { "asc" };
     let clear = TableQuery {
         cols: query.cols.clone(),
+        calc: query.calc.clone(),
         ..TableQuery::default()
     };
 
@@ -471,6 +570,7 @@ pub async fn dataset(
                 input type="hidden" name="dir" value=(direction(view.descending));
             }
             @for column in &query.cols { input type="hidden" name="cols" value=(column); }
+            @for (key, value) in query.calc_pairs() { input type="hidden" name=(key) value=(value); }
             label for="column" { "Show rows where" }
             select #column name="column" {
                 @for property in &set.properties {
@@ -522,6 +622,7 @@ pub async fn dataset(
                 }
             }
         }
+        (calculated_columns(set, &query, &view, calc_problem.as_deref()))
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
         div.tablewrap {
             table {

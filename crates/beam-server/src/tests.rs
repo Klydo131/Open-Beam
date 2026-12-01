@@ -5457,3 +5457,94 @@ async fn a_pivot_totals_from_the_rows_not_from_the_cells() {
         .body
         .contains("href=\"/datasets/sales/pivot\""));
 }
+
+#[tokio::test]
+async fn a_calculated_column_works_in_every_view_and_reaches_nothing_else() {
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let calc = "calc_name=with_tax&calc=amount+*+2&calc_name=label&calc=UPPER(region)+%26+%22%3A%22+%26+IF(amount+%3E+25%2C+%22big%22%2C+%22small%22)";
+    let table = get(
+        &site,
+        &format!("/datasets/sales?{calc}&sort=with_tax&dir=desc"),
+        Some(&bob),
+    )
+    .await;
+    assert_eq!(table.status, StatusCode::OK);
+    let body = &table.body;
+    assert!(
+        body.contains(">with_tax<span") && body.contains(">label</a></th>"),
+        "{body}"
+    );
+    assert!(
+        body.find(">80.0<").unwrap() < body.find(">60.5<").unwrap(),
+        "40 doubled, sorted first: {body}"
+    );
+    assert!(body.contains("EU:big") && body.contains("US:small"));
+    // Filtering on it, and keeping it in every link.
+    let filtered = get(
+        &site,
+        &format!("/datasets/sales?{calc}&column=with_tax&op=gt&value=50"),
+        Some(&bob),
+    )
+    .await
+    .body;
+    assert!(filtered.contains("Rows 1–2 of 2"), "{filtered}");
+    assert!(filtered.contains("calc_name=with_tax"), "links carry the formula");
+    // Chart, pivot and downloads read the same column.
+    let chart = get(
+        &site,
+        &format!("/datasets/sales/chart?{calc}&agg=sum&measure=with_tax&group=region"),
+        Some(&bob),
+    )
+    .await
+    .body;
+    assert!(
+        chart.contains("Sum of with_tax") && chart.contains(">81.5</td>"),
+        "EU: (10.5 + 30.25) * 2: {chart}"
+    );
+    let pivot = get(
+        &site,
+        &format!("/datasets/sales/pivot?{calc}&rows=label&columns=region"),
+        Some(&bob),
+    )
+    .await
+    .body;
+    assert!(pivot.contains(">EU:big</a>"), "{pivot}");
+    let csv = get(
+        &site,
+        &format!("/datasets/sales/export.csv?{calc}&cols=order_id&cols=with_tax"),
+        Some(&bob),
+    )
+    .await;
+    assert!(csv.body.contains("order_id,with_tax\r\n1,21.0\r\n"), "{}", csv.body);
+    // Mistakes are explained; nothing but the row's own columns is reachable.
+    for (formula, says) in [
+        ("amount%3B+DROP+TABLE+sales", "Something follows the end"),
+        ("amount+--+x", "no column named x"),
+        ("secret", "no column named secret"),
+        ("region+%2B+1", "needs numbers"),
+        ("read_csv(%22x%22)", "is not a function here"),
+    ] {
+        let page = get(
+            &site,
+            &format!("/datasets/sales?calc_name=x&calc={formula}"),
+            Some(&bob),
+        )
+        .await
+        .body;
+        assert!(page.contains(says), "{formula}: {page}");
+    }
+    let clash = get(&site, "/datasets/sales?calc_name=amount&calc=1", Some(&bob))
+        .await
+        .body;
+    assert!(clash.contains("already a column with that name"));
+    let many = "calc_name=a&calc=1&calc_name=b&calc=2&calc_name=c&calc=3&calc_name=d&calc=4";
+    assert!(get(&site, &format!("/datasets/sales?{many}"), Some(&bob))
+        .await
+        .body
+        .contains("at most 3"));
+    assert!(get(&site, "/datasets/sales", Some(&bob))
+        .await
+        .body
+        .contains("Calculated columns"));
+}

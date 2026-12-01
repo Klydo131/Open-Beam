@@ -37,6 +37,7 @@ pub fn entity_set(dataset: &Dataset) -> EntitySet {
                 },
             })
             .collect(),
+        source: None,
     }
 }
 
