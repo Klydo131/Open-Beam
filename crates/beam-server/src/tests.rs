@@ -5348,3 +5348,37 @@ async fn numbers_and_dates_kept_as_text_are_read_only_as_the_owner_says() {
     assert!(bad.location().contains("error=failed"), "{}", bad.location());
     assert!(site.state.engine.dataset("bad").is_none());
 }
+
+#[tokio::test]
+async fn power_bi_opens_from_a_connection_file_that_holds_no_password() {
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let table = get(&site, "/datasets/sales", Some(&bob)).await.body;
+    assert!(table.contains("href=\"/datasets/sales/power-bi.pbids\""));
+    // Sheets is pointed at the workbook, which keeps types, not the CSV.
+    assert!(table.contains("/datasets/sales/export.xlsx") && table.contains("File &gt; Import &gt; Upload"));
+    let file = get(&site, "/datasets/sales/power-bi.pbids", Some(&bob)).await;
+    assert_eq!(file.status, StatusCode::OK);
+    assert_eq!(file.headers.get(CONTENT_TYPE).unwrap(), "application/json");
+    assert!(file
+        .headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("sales.pbids"));
+    let parsed = file.json();
+    assert_eq!(parsed["version"], "0.1");
+    let details = &parsed["connections"][0]["details"];
+    assert_eq!(details["protocol"], "odata");
+    assert_eq!(details["address"]["url"], "http://beam.test:9000/odata/");
+    assert!(!file.body.contains(USER_PASSWORD) && !file.body.contains("bob"));
+    assert_eq!(
+        get(&site, "/datasets/nothing/power-bi.pbids", Some(&bob)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(&site, "/datasets/sales/power-bi.pbids", None).await.status,
+        StatusCode::SEE_OTHER
+    );
+}

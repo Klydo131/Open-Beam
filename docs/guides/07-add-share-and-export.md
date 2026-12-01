@@ -81,11 +81,23 @@ Every table has a **Use this data somewhere else** panel.
 | To use it in | Do this |
 | --- | --- |
 | Excel | Select **Download Excel** and open the file. |
-| Google Sheets | Select **Download CSV**, then in Sheets choose **File → Import → Upload**. |
+| Google Sheets | Select **Download Excel**, then in Sheets choose **File → Import → Upload**. Numbers and dates stay numbers and dates, and the data arrives as a table. A CSV would be read again by Sheets, which can turn codes into numbers and guess the date order. |
+| Power BI Desktop (Windows) | Open the **connection file** from the panel: Power BI starts on this server's feed, asks for your Open Beam sign-in, and lists the datasets to tick. The file holds the address only, never a password. |
 | Power BI or Excel, kept up to date | Choose **Get Data → OData feed**, enter the address shown, and sign in with **Basic** using your Open Beam username and password. Refreshing fetches the latest data. |
 
 Downloads contain exactly what is on screen: the same filter, sort and columns,
 up to 100,000 rows. For more rows, use the Power BI or Excel connection.
+
+An Excel download holds the rows as a named table, which Power BI and Google
+Sheets read as one, and an **About** sheet: the dataset, its description,
+the filter and sort, when the file was made, and each column's type and
+meaning. Whole numbers of 16 digits or more are written as text, because
+Excel keeps only 15 digits and would silently change the rest to zeros.
+
+Scheduled refresh in the Power BI service, as opposed to Power BI Desktop,
+may need an on-premises data gateway for a feed signed in with Basic:
+Microsoft's connector page says so, though some users report otherwise.
+Check it on your own tenant before relying on it.
 
 Google Sheets cannot connect live yet: Sheets fetches data from Google's
 servers, which cannot sign in to Open Beam on your computer.

@@ -565,11 +565,14 @@ pub async fn dataset(
                 }
                 li {
                     strong { "Google Sheets" }
-                    span { "Select " a href=(with_query(&format!("/datasets/{}/export.csv", set.name), &here)) download { "Download CSV" } ", then in Sheets choose File > Import > Upload." }
+                    span { "Select " a href=(with_query(&format!("/datasets/{}/export.xlsx", set.name), &here)) download { "Download Excel" } ", then in Sheets choose File > Import > Upload. Numbers and dates arrive as numbers and dates, and the data as a table. A CSV would be re-read by Sheets, which can turn codes into numbers and guess date order." }
                 }
                 li {
                     strong { "Power BI" }
-                    span { "Choose Get Data > OData feed, enter " code { (feed::base_url(&state, &headers)) "/odata/" } " and sign in with Basic using your Open Beam username and password. It stays up to date when you refresh." }
+                    span {
+                        "On Windows, open " a href={ "/datasets/" (set.name) "/power-bi.pbids" } download { "this connection file" } " in Power BI Desktop, or choose Get Data > OData feed and enter "
+                        code { (feed::base_url(&state, &headers)) "/odata/" } ". Sign in with Basic using your Open Beam username and password, then tick " strong { (set.name) } ". It stays up to date when you refresh."
+                    }
                 }
             }
             p.hint { "Downloads contain exactly what is shown above: the same filter, sort and columns." }

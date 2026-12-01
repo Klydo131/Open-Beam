@@ -186,6 +186,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/model/apply", post(crate::model_edit::apply_route))
         .route("/datasets/{name}/export.csv", get(export::csv))
         .route("/datasets/{name}/export.xlsx", get(export::excel))
+        .route("/datasets/{name}/power-bi.pbids", get(export::pbids))
         .route("/datasets/{name}/share", get(uploads::sharing).post(uploads::share))
         .route("/datasets/{name}/share/{account}/remove", post(uploads::unshare))
         .route("/datasets/{name}/delete", post(uploads::delete))

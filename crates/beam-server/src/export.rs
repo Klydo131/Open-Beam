@@ -83,10 +83,65 @@ pub fn to_csv(columns: &[Property], rows: &[Vec<Value>]) -> Vec<u8> {
     bytes
 }
 
+/// What a workbook says about its own data on its "About" sheet, so a
+/// copy passed around in Excel, Power BI or Google Sheets still says where
+/// it came from and what each column means.
+#[derive(Debug, Clone, Default)]
+pub struct About {
+    pub dataset: String,
+    /// What one row is, from the dataset's description or the model.
+    pub description: Option<String>,
+    /// The filter in force, in words, if any.
+    pub filter: Option<String>,
+    pub sort: Option<String>,
+    /// UTC, when the file was made.
+    pub made_at: String,
+    /// Per column: its meaning, if written.
+    pub meanings: Vec<(String, String)>,
+}
+
+/// Plain words for a column's type.
+fn type_words(edm: EdmType) -> &'static str {
+    match edm {
+        EdmType::Boolean => "Yes / no",
+        EdmType::Int32 | EdmType::Int64 => "Whole number",
+        EdmType::Double | EdmType::Decimal { .. } => "Number",
+        EdmType::String => "Text",
+        EdmType::Date => "Date",
+        EdmType::DateTimeOffset => "Date and time (UTC)",
+    }
+}
+
+/// Excel keeps 15 significant digits and silently turns the rest into
+/// zeros, so a whole number with more is written as text, exactly.
+const EXCEL_DIGITS: f64 = 1e15;
+
+/// A name for the Excel table: one that is not also a cell address
+/// ("q1", "ab12") or the R/C shorthand, which Excel refuses.
+fn table_name(dataset: &str) -> String {
+    let letters = dataset.trim_end_matches(|c: char| c.is_ascii_digit());
+    let cell_like = letters.len() < dataset.len()
+        && !letters.is_empty()
+        && letters.len() <= 3
+        && letters.chars().all(|c| c.is_ascii_alphabetic());
+    let mut name: String = dataset
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+        name.insert_str(0, "t_");
+    }
+    if cell_like || ["r", "c"].contains(&name.to_ascii_lowercase().as_str()) {
+        name.push_str("_data");
+    }
+    name.chars().take(255).collect()
+}
+
 pub fn to_excel(
     sheet_name: &str,
     columns: &[Property],
     rows: &[Vec<Value>],
+    about: &About,
 ) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
     let mut workbook = Workbook::new();
     let sheet = workbook.add_worksheet();
@@ -107,8 +162,8 @@ pub fn to_excel(
                     sheet.write_boolean(r, c, *b)?;
                 }
                 Value::Number(n) => match n.as_f64() {
-                    // Integers beyond 2^53 would silently lose digits as numbers.
-                    Some(f) if f.abs() < 9_007_199_254_740_992.0 => {
+                    // Whole numbers of 16 digits or more lose digits in Excel.
+                    Some(f) if !(f.fract() == 0.0 && f.abs() >= EXCEL_DIGITS) => {
                         sheet.write_number(r, c, f)?;
                     }
                     _ => {
@@ -138,9 +193,63 @@ pub fn to_excel(
     }
     if !columns.is_empty() {
         sheet.set_freeze_panes(1, 0)?;
-        sheet.autofilter(0, 0, rows.len() as u32, columns.len() as u16 - 1)?;
+        if rows.is_empty() {
+            sheet.autofilter(0, 0, 0, columns.len() as u16 - 1)?;
+        } else {
+            // A named table: Power BI lists it by name and refreshes it
+            // reliably, and Google Sheets imports it as a table of its own.
+            let headers: Vec<rust_xlsxwriter::TableColumn> = columns
+                .iter()
+                .map(|c| rust_xlsxwriter::TableColumn::new().set_header(&c.name))
+                .collect();
+            let table = rust_xlsxwriter::Table::new()
+                .set_name(table_name(&about.dataset))
+                .set_columns(&headers);
+            sheet.add_table(0, 0, rows.len() as u32, columns.len() as u16 - 1, &table)?;
+        }
         sheet.autofit();
     }
+    // Everything a reader needs to trust the copy, written as text only.
+    let info = workbook.add_worksheet().set_name("About")?;
+    let wrap = Format::new().set_text_wrap();
+    let mut line = 0u32;
+    let mut pair =
+        |info: &mut rust_xlsxwriter::Worksheet, key: &str, value: &str| -> Result<(), rust_xlsxwriter::XlsxError> {
+            info.write_string_with_format(line, 0, key, &bold)?;
+            info.write_string_with_format(line, 1, value, &wrap)?;
+            line += 1;
+            Ok(())
+        };
+    pair(info, "Dataset", &about.dataset)?;
+    if let Some(text) = &about.description {
+        pair(info, "What one row is", text)?;
+    }
+    pair(info, "Rows", &rows.len().to_string())?;
+    pair(info, "Filter", about.filter.as_deref().unwrap_or("none: every row"))?;
+    if let Some(sort) = &about.sort {
+        pair(info, "Sorted by", sort)?;
+    }
+    pair(info, "Made", &format!("{} UTC, from Open Beam", about.made_at))?;
+    pair(
+        info,
+        "Note",
+        "Long numbers (16 digits or more) are written as text so no digit is lost; Excel keeps only 15.",
+    )?;
+    line += 1;
+    for (column, heading) in ["Column", "Type", "Meaning"].iter().enumerate() {
+        info.write_string_with_format(line, column as u16, *heading, &bold)?;
+    }
+    for column in columns {
+        line += 1;
+        info.write_string(line, 0, &column.name)?;
+        info.write_string(line, 1, type_words(column.edm))?;
+        if let Some((_, meaning)) = about.meanings.iter().find(|(c, _)| *c == column.name) {
+            info.write_string_with_format(line, 2, meaning, &wrap)?;
+        }
+    }
+    info.set_column_width(0, 22)?;
+    info.set_column_width(1, 22)?;
+    info.set_column_width(2, 70)?;
     workbook.save_to_buffer()
 }
 
@@ -219,9 +328,37 @@ async fn export(
     }
     let columns = plan.columns;
     let set_name = set.name.clone();
+    let notes = state.accounts.notes(&set.name).unwrap_or_default();
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let about = About {
+        dataset: set.name.clone(),
+        description: notes.iter().find(|n| n.column.is_empty()).map(|n| n.text.clone()),
+        filter: view.filter.clone(),
+        sort: view.sort.map(|c| {
+            format!(
+                "{c}, {}",
+                if view.descending {
+                    "largest or latest first"
+                } else {
+                    "smallest or earliest first"
+                }
+            )
+        }),
+        made_at: crate::net::rfc3339(seconds)
+            .replace('T', " ")
+            .trim_end_matches('Z')
+            .to_string(),
+        meanings: notes
+            .iter()
+            .filter(|n| !n.column.is_empty())
+            .map(|n| (n.column.clone(), n.text.clone()))
+            .collect(),
+    };
     let built = tokio::task::spawn_blocking(move || match kind {
         Kind::Csv => Ok(to_csv(&columns, &rows)),
-        Kind::Excel => to_excel(&set_name, &columns, &rows).map_err(|e| e.to_string()),
+        Kind::Excel => to_excel(&set_name, &columns, &rows, &about).map_err(|e| e.to_string()),
     })
     .await;
     let Ok(Ok(bytes)) = built else {
@@ -247,6 +384,46 @@ async fn export(
             (CONTENT_DISPOSITION, disposition),
         ],
         bytes,
+    )
+        .into_response()
+}
+
+/// A Power BI Desktop connection file (.pbids): opening it starts Power
+/// BI on this server's data feed, asks for the Open Beam sign-in, and lists
+/// the datasets to choose from. It holds the address only, never a
+/// password, and names the feed's root so scheduled refresh can test the
+/// connection (Microsoft Learn, "Use PBIDS files to get data").
+pub async fn pbids(state: State<Arc<AppState>>, Path(name): Path<String>, headers: HeaderMap) -> Response {
+    let State(state) = state;
+    let signed = match require_signed_in(&state, &headers) {
+        Ok(signed) => signed,
+        Err(response) => return response,
+    };
+    if catalog::find(&state, &signed.session.account, &name).is_none() {
+        return message_page(
+            StatusCode::NOT_FOUND,
+            "Dataset not found",
+            "There is no dataset with that name.",
+        );
+    }
+    let body = serde_json::json!({
+        "version": "0.1",
+        "connections": [{
+            "details": {
+                "protocol": "odata",
+                "address": { "url": format!("{}/odata/", feed::base_url(&state, &headers)) }
+            },
+            "mode": "Import"
+        }]
+    });
+    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}.pbids\""))
+        .unwrap_or(HeaderValue::from_static("attachment"));
+    (
+        [
+            (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+            (CONTENT_DISPOSITION, disposition),
+        ],
+        body.to_string(),
     )
         .into_response()
 }
@@ -297,13 +474,39 @@ mod tests {
             json!("2025-01-07T09:15:00.000000Z"),
             json!(true),
         ]];
-        let bytes = to_excel("a_very_long_dataset_name_that_exceeds_the_limit", &columns(), &rows).unwrap();
+        let about = About {
+            dataset: "q1".into(),
+            filter: Some("region eq 'EU'".into()),
+            meanings: vec![("amount".into(), "Money taken, in euros.".into())],
+            ..About::default()
+        };
+        let bytes = to_excel(
+            "a_very_long_dataset_name_that_exceeds_the_limit",
+            &columns(),
+            &rows,
+            &about,
+        )
+        .unwrap();
         assert!(bytes.starts_with(b"PK\x03\x04"));
         let mut workbook: Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(bytes)).unwrap();
         assert_eq!(
             workbook.sheet_names(),
-            vec!["a_very_long_dataset_name_that_e".to_string()]
+            vec!["a_very_long_dataset_name_that_e".to_string(), "About".to_string()]
         );
+        // The data is a named table, which Power BI and Google Sheets read
+        // as one; "q1" alone would be a cell address, which Excel refuses.
+        workbook.load_tables().unwrap();
+        assert_eq!(workbook.table_names(), vec!["q1_data"]);
+        let about = workbook.worksheet_range("About").unwrap();
+        let text: Vec<String> = about.rows().flatten().map(|c| c.to_string()).collect();
+        for expected in [
+            "region eq 'EU'",
+            "Money taken, in euros.",
+            "Date and time (UTC)",
+            "Yes / no",
+        ] {
+            assert!(text.iter().any(|t| t == expected), "About lacks {expected}: {text:?}");
+        }
         let range = workbook.worksheet_range_at(0).unwrap().unwrap();
         assert_eq!(range.get((0, 1)), Some(&Data::String("amount".into())));
         assert_eq!(
@@ -317,6 +520,37 @@ mod tests {
             panic!("expected a date")
         };
         assert_eq!(when.to_ymd_hms_milli(), (2025, 1, 7, 9, 15, 0, 0));
+    }
+
+    #[test]
+    fn long_whole_numbers_are_written_as_text_so_no_digit_is_lost() {
+        use calamine::{Data, Reader, Xlsx};
+        let one = vec![Property {
+            name: "id".into(),
+            edm: EdmType::Int64,
+        }];
+        let rows = vec![vec![json!(1234567890123456_i64)], vec![json!(123456789012345_i64)]];
+        let bytes = to_excel("ids", &one, &rows, &About::default()).unwrap();
+        let mut workbook: Xlsx<_> = calamine::open_workbook_from_rs(std::io::Cursor::new(bytes)).unwrap();
+        let range = workbook.worksheet_range_at(0).unwrap().unwrap();
+        assert_eq!(
+            range.get((1, 0)),
+            Some(&Data::String("1234567890123456".into())),
+            "16 digits: text"
+        );
+        assert_eq!(
+            range.get((2, 0)),
+            Some(&Data::Float(123456789012345.0)),
+            "15 digits: a number"
+        );
+        for (dataset, table) in [
+            ("sales", "sales"),
+            ("ab12", "ab12_data"),
+            ("r", "r_data"),
+            ("2024", "t_2024"),
+        ] {
+            assert_eq!(table_name(dataset), table);
+        }
     }
 
     #[test]
