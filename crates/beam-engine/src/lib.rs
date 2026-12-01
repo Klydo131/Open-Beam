@@ -518,7 +518,12 @@ impl Engine {
         if columns.len() > MAX_UPLOAD_COLUMNS {
             return Err(EngineError::TooWide);
         }
-        read_as::suggest(&conn, &base, &columns)
+        // Many full reads of the file: under the same time limit and the
+        // same places for running queries as everything else, so reloading
+        // a review page cannot keep the engine busy without end.
+        self.within_time_limit(&conn, "read-as suggestions", || {
+            read_as::suggest(&conn, &base, &columns)
+        })
     }
 
     pub fn preview(&self, file: &str, format: Format, limit: usize) -> Result<Preview, EngineError> {
@@ -1781,6 +1786,25 @@ mod tests {
             ..Default::default()
         };
         assert!(engine.add_upload_cleaned("wrong", "r.csv", Format::Csv, wrong).is_err());
+    }
+
+    #[test]
+    fn readings_are_worked_out_under_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = dir.path().join("uploads");
+        let engine = Engine::open_with_uploads(&[], Some(&uploads)).unwrap();
+        let mut text = String::from("a,b,c\n");
+        for n in 0..200_000 {
+            text.push_str(&format!("\"${n},000.50\",{n}%,x{n}\n"));
+        }
+        fs::write(uploads.join("big.csv"), text).unwrap();
+        engine.set_query_timeout(std::time::Duration::from_millis(1));
+        assert!(matches!(
+            engine.read_as_suggestions("big.csv", Format::Csv),
+            Err(EngineError::TimedOut)
+        ));
+        engine.set_query_timeout(std::time::Duration::from_secs(30));
+        assert!(!engine.read_as_suggestions("big.csv", Format::Csv).unwrap().is_empty());
     }
 
     #[test]

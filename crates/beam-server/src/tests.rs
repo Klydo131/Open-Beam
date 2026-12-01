@@ -5783,3 +5783,21 @@ async fn out_of_range_numbers_in_a_formula_give_empty_values_not_a_broken_view()
         .body;
     assert!(page.contains("too large a number"), "{page}");
 }
+
+#[tokio::test]
+async fn a_review_page_works_out_its_readings_once() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let drafted = upload_draft(&site, &bob, &csrf, "m.csv", b"amount\n\"$1,234.50\"\n\"$2.00\"\n").await;
+    let path = drafted.location().to_string();
+    assert!(get(&site, &path, Some(&bob)).await.body.contains("number_point|amount"));
+    let queries = site.state.engine.stats().queries_total;
+    for _ in 0..3 {
+        assert!(get(&site, &path, Some(&bob)).await.body.contains("number_point|amount"));
+    }
+    assert_eq!(
+        site.state.engine.stats().queries_total,
+        queries,
+        "reloads do no work again"
+    );
+}

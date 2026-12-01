@@ -119,19 +119,25 @@ pub async fn review(
     };
     // Readings are worked out over the whole file; one that cannot be
     // worked out is simply not offered.
-    let suggestions = {
-        let worker = state.clone();
-        let file = draft.file.clone();
-        tokio::task::spawn_blocking(move || worker.engine.read_as_suggestions(&file, format_of(&file)))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
+    // Worked out once per draft, under the engine's time limit; when that
+    // runs out none are offered, and a reload does not try again.
+    let suggestions = match state.remembered_readings(&draft.file) {
+        Some(kept) => kept,
+        None => {
+            let worker = state.clone();
+            let file = draft.file.clone();
+            let found = tokio::task::spawn_blocking(move || worker.engine.read_as_suggestions(&file, format_of(&file)))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            state.remember_readings(&draft.file, found)
+        }
     };
     // One choice per column: a single reading, or several the person
     // must choose between.
     let mut readings: Vec<(String, Vec<beam_engine::Suggestion>)> = Vec::new();
-    for suggestion in suggestions {
+    for suggestion in suggestions.iter().cloned() {
         match readings.iter_mut().find(|(c, _)| *c == suggestion.column) {
             Some((_, list)) => list.push(suggestion),
             None => readings.push((suggestion.column.clone(), vec![suggestion])),

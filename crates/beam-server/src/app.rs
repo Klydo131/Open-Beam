@@ -36,6 +36,9 @@ pub struct AppState {
     /// Review-page previews, worked out once per draft and kept while the
     /// draft waits. Bounded; anything evicted is simply worked out again.
     previews: std::sync::Mutex<std::collections::HashMap<String, Arc<beam_engine::Preview>>>,
+    /// Readings offered on a draft's review page, worked out once per
+    /// draft; one that could not be worked out is kept as none.
+    readings: std::sync::Mutex<std::collections::HashMap<String, Arc<Vec<beam_engine::Suggestion>>>>,
     /// Dataset profiles, each with the engine generation it was worked out
     /// at, so it is reused until the datasets change. Bounded.
     profiles: std::sync::Mutex<std::collections::HashMap<String, (u64, Profile)>>,
@@ -72,6 +75,7 @@ impl AppState {
             guard: auth::Guard::default(),
             connections: Arc::default(),
             previews: std::sync::Mutex::default(),
+            readings: std::sync::Mutex::default(),
             profiles: std::sync::Mutex::default(),
             model: std::sync::RwLock::new(None),
             model_path: None,
@@ -127,6 +131,31 @@ impl AppState {
 
     pub fn forget_preview(&self, file: &str) {
         self.previews.lock().unwrap_or_else(|e| e.into_inner()).remove(file);
+        self.readings.lock().unwrap_or_else(|e| e.into_inner()).remove(file);
+    }
+
+    /// The readings worked out for a draft, if any were.
+    pub fn remembered_readings(&self, file: &str) -> Option<Arc<Vec<beam_engine::Suggestion>>> {
+        self.readings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(file)
+            .cloned()
+    }
+
+    pub fn remember_readings(
+        &self,
+        file: &str,
+        readings: Vec<beam_engine::Suggestion>,
+    ) -> Arc<Vec<beam_engine::Suggestion>> {
+        const KEPT: usize = 64;
+        let mut kept = self.readings.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() >= KEPT {
+            kept.clear();
+        }
+        let readings = Arc::new(readings);
+        kept.insert(file.to_string(), readings.clone());
+        readings
     }
 
     /// Cookies are marked `Secure` when the site is published over HTTPS.

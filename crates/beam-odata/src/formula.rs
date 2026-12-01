@@ -18,6 +18,9 @@
 
 use crate::{quote_ident, EdmType, EntitySet};
 
+/// Most SQL one formula may compile to, in bytes.
+const MAX_SQL: usize = 16_384;
+
 /// Most days a date may be moved by: about 8,000 years either way.
 const MAX_DAYS: u32 = 3_000_000;
 
@@ -462,8 +465,11 @@ impl Parser<'_> {
             }
             "ISBLANK" => {
                 count(1..=1)?;
+                // Each argument is written once: writing it twice doubles the
+                // SQL at every level of nesting, and a short formula could
+                // then take the engine minutes to plan.
                 let blank = if args[0].kind == Kind::Text {
-                    format!("({} IS NULL OR {} = '')", a(0), a(0))
+                    format!("(coalesce({}, '') = '')", a(0))
                 } else {
                     format!("({} IS NULL)", a(0))
                 };
@@ -552,6 +558,12 @@ pub fn compile(text: &str, set: &EntitySet) -> Result<(String, Kind), String> {
     if parser.at < parser.tokens.len() {
         return Err("Something follows the end of the formula; check the brackets and operators.".into());
     }
+    // A backstop: whatever the formula, the SQL the engine must plan stays
+    // small, so planning time stays bounded (the query time limit only
+    // starts once planning is done).
+    if part.sql.len() > MAX_SQL {
+        return Err("The formula is too complex; split it into simpler columns.".into());
+    }
     Ok((part.sql, part.kind))
 }
 
@@ -638,6 +650,21 @@ mod tests {
         ] {
             let (sql, _) = compile(formula, &set()).unwrap();
             assert!(!sql.contains("inf") && !sql.contains("NaN"), "{sql}");
+        }
+        // Nesting that would double the SQL at each level stays small, and
+        // anything that still grows is refused before it reaches the engine.
+        let mut nested = "region".to_string();
+        for _ in 0..15 {
+            nested = format!("IF(ISBLANK({nested}), \"\", \"\")");
+        }
+        let (sql, _) = compile(&nested, &set()).unwrap();
+        assert!(sql.len() < 4_000, "{} bytes", sql.len());
+        let mut dated = "1".to_string();
+        for _ in 0..14 {
+            dated = format!("YEAR(sold_on + {dated})");
+        }
+        if let Ok((sql, _)) = compile(&dated, &set()) {
+            assert!(sql.len() <= MAX_SQL);
         }
         let deep = "(".repeat(40) + "1" + &")".repeat(40);
         assert!(compile(&deep, &set()).is_err());
