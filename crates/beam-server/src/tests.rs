@@ -4763,6 +4763,12 @@ async fn every_lesson_lands_on_its_tip_and_people_see_only_their_lessons() {
             assert!(!links.iter().any(|l| l.contains("/admin/")));
         }
     }
+    // A model with no metrics or rules says so instead of pointing nowhere.
+    let (cookie, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    assert!(get(&site, "/learn", Some(&cookie))
+        .await
+        .body
+        .contains("The model has none of these yet."));
     // Signed out, the page asks for sign-in.
     assert_eq!(get(&site, "/learn", None).await.status, StatusCode::SEE_OTHER);
 }

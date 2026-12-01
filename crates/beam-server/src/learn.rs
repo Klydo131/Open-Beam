@@ -328,7 +328,7 @@ fn try_it(
     visible: &[Entry],
     account: &beam_accounts::Account,
     presentable: Option<String>,
-    modelled: bool,
+    modelled: &[&str],
 ) -> Result<String, &'static str> {
     let anchor = format!("#learn-{}", lesson.id);
     let any = visible.first().map(|e| e.set.name.clone());
@@ -347,8 +347,11 @@ fn try_it(
         Place::Home => format!("/{anchor}"),
         Place::AddData => format!("/data/new{anchor}"),
         Place::Accounts => format!("/admin/accounts{anchor}"),
-        Place::Model if lesson.audience == Audience::Model && !modelled => {
+        Place::Model if lesson.audience == Audience::Model && modelled.is_empty() => {
             return Err("No model has been written yet; an administrator can write one.")
+        }
+        Place::Model if lesson.audience == Audience::Model && !modelled.contains(&lesson.id) => {
+            return Err("The model has none of these yet.")
         }
         Place::Model => format!("/model{anchor}"),
         Place::Table => format!(
@@ -394,7 +397,20 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .find(|e| state.accounts.questions(&e.set.name).is_ok_and(|q| !q.is_empty()))
         .map(|e| e.set.name.clone());
     let admin = account.role == Role::Admin;
-    let modelled = state.model().is_some();
+    // The parts of the Model page there is something to show for.
+    let modelled: Vec<&str> = match state.model() {
+        None => Vec::new(),
+        Some(m) => {
+            let mut parts = vec!["objects", "words"];
+            if !m.links.is_empty() {
+                parts.push("links");
+            }
+            if !m.metrics.is_empty() || !m.rules.is_empty() {
+                parts.push("metrics");
+            }
+            parts
+        }
+    };
     let shown = |audience: Audience| match audience {
         Audience::Everyone | Audience::Curator | Audience::Model => true,
         Audience::Administrator => admin,
@@ -411,7 +427,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                                 h3 { (lesson.title) }
                                 (picture(lesson))
                                 ol.learn-steps { @for step in lesson.steps { li { (step) } } }
-                                @match try_it(lesson, &visible, account, presentable.clone(), modelled) {
+                                @match try_it(lesson, &visible, account, presentable.clone(), &modelled) {
                                     Ok(href) => a.button href=(href) { "Try it" },
                                     Err(why) => p.hint { (why) },
                                 }
