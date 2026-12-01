@@ -29,8 +29,6 @@ use std::sync::Arc;
 /// Most columns and rows shown; totals always cover every row.
 const MAX_COLUMNS: usize = 12;
 const MAX_ROWS: usize = 200;
-/// Most pairs read from the engine.
-const MAX_CELLS: u64 = 20_000;
 
 #[derive(Deserialize, Default)]
 pub struct PivotQuery {
@@ -47,18 +45,16 @@ pub struct PivotQuery {
     value: Option<String>,
 }
 
-/// Groups in order: dates and numbers in their own order, text by size.
-fn ordered_labels(totals: &[(String, f64)], natural: bool) -> Vec<String> {
-    let mut labels = totals.to_vec();
-    if natural {
-        labels.sort_by(|a, b| match (a.0.parse::<f64>(), b.0.parse::<f64>()) {
-            (Ok(x), Ok(y)) => x.total_cmp(&y),
-            _ => a.0.cmp(&b.0),
-        });
-    } else {
-        labels.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then(a.0.cmp(&b.0)));
-    }
-    labels.into_iter().map(|(label, _)| label).collect()
+/// A group's label, `None` for the empty group: kept apart from text
+/// that happens to read "(empty)", which is a different group.
+type Label = Option<String>;
+
+/// Each group shown, with its total.
+type Totals = Vec<(Label, f64)>;
+
+/// How a label is written on the page and in a workbook.
+fn shown(label: &Label) -> &str {
+    label.as_deref().unwrap_or("(empty)")
 }
 
 /// How a pivot's figures are shown, as in Excel's "Show Values As".
@@ -179,60 +175,109 @@ pub async fn pivot(
         }
     }
 
-    // Cells, row totals, column totals and the grand total, from one query.
-    let mut cells: Vec<(String, String, f64)> = Vec::new();
-    let (mut row_totals, mut column_totals) = (Vec::new(), Vec::new());
+    // Totals for each group, in order and only as many as are shown, then
+    // the cells for exactly those groups. Each query is small whatever the
+    // number of groups, and totals never depend on how many cells fit.
+    let mut cells: Vec<(Label, Label, f64)> = Vec::new();
+    let mut row_totals: Totals = Vec::new();
+    let mut column_totals: Totals = Vec::new();
     let mut grand = None;
-    let mut cut = false;
+    let (mut more_rows, mut more_columns) = (false, false);
     let mut ran = None;
+    let label = |v: &Value| v.as_str().map(str::to_string);
+    let measured = measure.map(|p| p.name.as_str()).filter(|_| !counting);
     if let (Some(r), Some(c)) = (rows_by, columns_by) {
-        let planned = beam_odata::plan_crosstab(
-            set,
-            &r.name,
-            &c.name,
-            measure.map(|p| p.name.as_str()).filter(|_| !counting),
-            aggregate.2,
-            bucket.2,
-            filter_text.as_deref(),
-            MAX_CELLS,
+        let groups = |by: &str, limit: usize| {
+            beam_odata::plan_groups(
+                set,
+                by,
+                measured,
+                aggregate.2,
+                bucket.2,
+                filter_text.as_deref(),
+                limit as u64,
+            )
+        };
+        let planned = (
+            groups(&r.name, MAX_ROWS),
+            groups(&c.name, MAX_COLUMNS),
+            beam_odata::plan_total(set, measured, aggregate.2, filter_text.as_deref()),
         );
-        ran = planned.as_ref().ok().map(|s| feed::shown_query(&s.sql, &s.params));
         match planned {
-            Ok(summary) => match feed::run(&state, summary.sql, &summary.params, 4).await {
-                Ok(found) => {
-                    cut = found.len() as u64 > MAX_CELLS;
-                    for line in found.into_iter().take(MAX_CELLS as usize) {
-                        let text = |v: &Value| v.as_str().map(str::to_string);
-                        let value = line[2].as_f64().unwrap_or(f64::NAN);
-                        match (line[3].as_i64(), text(&line[0]), text(&line[1])) {
-                            (Some(3), _, _) => grand = Some(value),
-                            (Some(2), _, Some(col)) => column_totals.push((col, value)),
-                            (Some(1), Some(row), _) => row_totals.push((row, value)),
-                            (Some(0), Some(row), Some(col)) => cells.push((row, col, value)),
-                            _ => {}
+            (Ok(rp), Ok(cp), Ok(gp)) if r.name != c.name => {
+                let read = |found: Vec<Vec<Value>>| -> Totals {
+                    found
+                        .into_iter()
+                        .map(|line| (label(&line[0]), line[1].as_f64().unwrap_or(f64::NAN)))
+                        .collect()
+                };
+                let outcome = async {
+                    let rows = read(feed::run(&state, rp.sql, &rp.params, 2).await?);
+                    let columns = read(feed::run(&state, cp.sql, &cp.params, 2).await?);
+                    let total = feed::run(&state, gp.sql, &gp.params, 1).await?;
+                    Ok::<_, feed::QueryFailure>((rows, columns, total))
+                };
+                match outcome.await {
+                    Ok((mut rows, mut columns, total)) => {
+                        more_rows = rows.len() > MAX_ROWS;
+                        more_columns = columns.len() > MAX_COLUMNS;
+                        rows.truncate(MAX_ROWS);
+                        columns.truncate(MAX_COLUMNS);
+                        grand = total.first().and_then(|t| t[0].as_f64());
+                        let row_keys: Vec<Label> = rows.iter().map(|t| t.0.clone()).collect();
+                        let column_keys: Vec<Label> = columns.iter().map(|t| t.0.clone()).collect();
+                        let planned = beam_odata::plan_cells(
+                            set,
+                            &r.name,
+                            &c.name,
+                            measured,
+                            aggregate.2,
+                            bucket.2,
+                            filter_text.as_deref(),
+                            &row_keys,
+                            &column_keys,
+                        );
+                        ran = planned.as_ref().ok().map(|s| feed::shown_query(&s.sql, &s.params));
+                        match planned {
+                            Ok(p) => {
+                                match feed::run(&state, p.sql, &p.params, 3).await {
+                                    Ok(found) => {
+                                        cells = found
+                                            .into_iter()
+                                            .map(|line| {
+                                                (label(&line[0]), label(&line[1]), line[2].as_f64().unwrap_or(f64::NAN))
+                                            })
+                                            .collect();
+                                    }
+                                    Err(feed::QueryFailure::TimedOut) => problem = Some(feed::TOO_LONG),
+                                    Err(_) => problem = Some(
+                                        "That summary could not be worked out. Check the filter value and try again.",
+                                    ),
+                                }
+                            }
+                            Err(_) => problem = Some("Choose two different columns, and a number column to add up."),
                         }
+                        row_totals = rows;
+                        column_totals = columns;
+                    }
+                    Err(feed::QueryFailure::TimedOut) => problem = Some(feed::TOO_LONG),
+                    Err(_) => {
+                        problem = Some("That summary could not be worked out. Check the filter value and try again.")
                     }
                 }
-                Err(feed::QueryFailure::TimedOut) => problem = Some(feed::TOO_LONG),
-                Err(_) => problem = Some("That summary could not be worked out. Check the filter value and try again."),
-            },
-            Err(_) => problem = Some("Choose two different columns, and a number column to add up."),
+            }
+            _ => problem = Some("Choose two different columns, and a number column to add up."),
         }
     } else {
         problem = Some("This dataset needs two columns to make a pivot.");
     }
-    let natural = |p: Option<&Property>| p.is_some_and(|p| !matches!(p.edm, EdmType::String | EdmType::Boolean));
-    let mut row_labels = ordered_labels(&row_totals, natural(rows_by));
-    let mut column_labels = ordered_labels(&column_totals, natural(columns_by));
-    let more_rows = row_labels.len().saturating_sub(MAX_ROWS);
-    let more_columns = column_labels.len().saturating_sub(MAX_COLUMNS);
-    row_labels.truncate(MAX_ROWS);
-    column_labels.truncate(MAX_COLUMNS);
-    let raw_cell = |row: &str, col: &str| cells.iter().find(|c| c.0 == row && c.1 == col).map(|c| c.2);
-    let total_of = |list: &[(String, f64)], label: &str| list.iter().find(|t| t.0 == label).map(|t| t.1);
+    let row_labels: Vec<Label> = row_totals.iter().map(|t| t.0.clone()).collect();
+    let column_labels: Vec<Label> = column_totals.iter().map(|t| t.0.clone()).collect();
+    let raw_cell = |row: &Label, col: &Label| cells.iter().find(|c| c.0 == *row && c.1 == *col).map(|c| c.2);
+    let total_of = |list: &[(Label, f64)], label: &Label| list.iter().find(|t| t.0 == *label).map(|t| t.1);
     // Excel's rules: in "% of row" every row total is 100% and a column's
     // total is its share of everything; "% of column" the other way round.
-    let cell = |row: &str, col: &str| -> Option<f64> {
+    let cell = |row: &Label, col: &Label| -> Option<f64> {
         let v = raw_cell(row, col);
         match show {
             Show::Value => v,
@@ -241,7 +286,7 @@ pub async fn pivot(
             Show::Total => share(v, grand),
         }
     };
-    let row_total = |row: &str| -> Option<f64> {
+    let row_total = |row: &Label| -> Option<f64> {
         let v = total_of(&row_totals, row);
         match show {
             Show::Value => v,
@@ -249,7 +294,7 @@ pub async fn pivot(
             Show::Column | Show::Total => share(v, grand),
         }
     };
-    let column_total = |col: &str| -> Option<f64> {
+    let column_total = |col: &Label| -> Option<f64> {
         let v = total_of(&column_totals, col);
         match show {
             Show::Value => v,
@@ -283,9 +328,10 @@ pub async fn pivot(
         None => String::new(),
     };
     // A row label opens the rows behind it, when the label is the value.
-    let rows_link = |label: &str| -> Option<String> {
+    let rows_link = |label: &Label| -> Option<String> {
         let r = rows_by?;
-        (r.edm == EdmType::String && label != "(empty)").then(|| {
+        let label = label.as_deref()?;
+        (r.edm == EdmType::String).then(|| {
             let mut q = form_urlencoded::Serializer::new(String::new());
             q.append_pair("column", &r.name)
                 .append_pair("op", "eq")
@@ -394,18 +440,17 @@ pub async fn pivot(
                     h2 { (title) }
                     div.actions { a.button.quiet href=(download) download { "Download Excel" } }
                 }
-                @if more_columns > 0 || more_rows > 0 || cut {
+                @if more_columns || more_rows {
                     p.hint {
-                        @if more_columns > 0 { "The " (column_labels.len()) " largest of " (column_labels.len() + more_columns) " columns are shown. " }
-                        @if more_rows > 0 { "The first " (row_labels.len()) " of " (row_labels.len() + more_rows) " rows are shown. " }
-                        @if cut { "There are too many pairs to show them all; filter the data first. " }
-                        "Totals always cover every row."
+                        @if more_columns { "Only the first " (column_labels.len()) " columns are shown. " }
+                        @if more_rows { "Only the first " (row_labels.len()) " rows are shown. " }
+                        "Totals always cover every row; filter the data to see the rest."
                     }
                 }
                 div.tablewrap { table.pivot {
                     thead { tr {
                         th scope="col" { (named(rows_by)) " \u{2193} / " (named(columns_by)) " \u{2192}" }
-                        @for col in &column_labels { th.num scope="col" { (col) } }
+                        @for col in &column_labels { th.num scope="col" class=[col.is_none().then_some("blank")] { (shown(col)) } }
                         th.num.total.row-total scope="col" { "Total" }
                     } }
                     tbody {
@@ -413,8 +458,8 @@ pub async fn pivot(
                             tr {
                                 th scope="row" {
                                     @match rows_link(row) {
-                                        Some(href) => a href=(href) { (row) },
-                                        None => (row),
+                                        Some(href) => a href=(href) { (shown(row)) },
+                                        None => span class=[row.is_none().then_some("blank")] { (shown(row)) },
                                     }
                                 }
                                 @for col in &column_labels {
@@ -448,8 +493,8 @@ pub async fn pivot(
 struct Grid<'a> {
     title: &'a str,
     corner: String,
-    rows: &'a [String],
-    columns: &'a [String],
+    rows: &'a [Label],
+    columns: &'a [Label],
     /// Figures are percentages, written as fractions with a % format so
     /// Excel, Power BI and Sheets see numbers, not text.
     percent: bool,
@@ -461,9 +506,9 @@ impl Grid<'_> {
         &self,
         dataset: &str,
         filter: Option<&str>,
-        cell: &dyn Fn(&str, &str) -> Option<f64>,
-        row_total: &dyn Fn(&str) -> Option<f64>,
-        column_total: &dyn Fn(&str) -> Option<f64>,
+        cell: &dyn Fn(&Label, &Label) -> Option<f64>,
+        row_total: &dyn Fn(&Label) -> Option<f64>,
+        column_total: &dyn Fn(&Label) -> Option<f64>,
         grand: Option<f64>,
     ) -> Result<Vec<u8>, rust_xlsxwriter::XlsxError> {
         use rust_xlsxwriter::{Format, Workbook};
@@ -477,11 +522,13 @@ impl Grid<'_> {
         let total = number.clone().set_bold();
         let sheet = book.add_worksheet().set_name("Pivot")?;
         // People's labels are written as text, never as formulas.
-        sheet.write_string_with_format(0, 0, self.title, &bold)?;
-        sheet.write_string_with_format(2, 0, &self.corner, &bold)?;
+        // Excel refuses a cell over 32,767 characters, so every label fits.
+        let fit = crate::present::fits_a_cell;
+        sheet.write_string_with_format(0, 0, fit(self.title), &bold)?;
+        sheet.write_string_with_format(2, 0, fit(&self.corner), &bold)?;
         let last = self.columns.len() as u16 + 1;
         for (i, col) in self.columns.iter().enumerate() {
-            sheet.write_string_with_format(2, i as u16 + 1, col, &bold)?;
+            sheet.write_string_with_format(2, i as u16 + 1, fit(shown(col)), &bold)?;
         }
         sheet.write_string_with_format(2, last, "Total", &bold)?;
         let put = |sheet: &mut rust_xlsxwriter::Worksheet, r: u32, c: u16, v: Option<f64>, f: &Format| match v {
@@ -492,7 +539,7 @@ impl Grid<'_> {
         };
         for (i, row) in self.rows.iter().enumerate() {
             let r = 3 + i as u32;
-            sheet.write_string_with_format(r, 0, row, &bold)?;
+            sheet.write_string_with_format(r, 0, fit(shown(row)), &bold)?;
             for (j, col) in self.columns.iter().enumerate() {
                 put(sheet, r, j as u16 + 1, cell(row, col), &number)?;
             }
@@ -509,7 +556,7 @@ impl Grid<'_> {
         let about = book.add_worksheet().set_name("About")?;
         let lines = [
             ("Dataset", dataset.to_string()),
-            ("Pivot", self.title.to_string()),
+            ("Pivot", fit(self.title)),
             ("Filter", filter.unwrap_or("none: every row").to_string()),
             (
                 "Totals",
@@ -530,17 +577,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shades_rise_with_size_and_groups_keep_their_order() {
+    fn shades_rise_with_size_and_empty_groups_have_their_own_key() {
         assert_eq!(shade(0.0, 10.0), "heat-0");
         assert_eq!(shade(1.0, 10.0), "heat-1");
         assert_eq!(shade(10.0, 10.0), "heat-5");
         assert_eq!(shade(-10.0, 10.0), "heat-5", "by size, whatever the sign");
-        let totals = vec![("9".to_string(), 1.0), ("10".to_string(), 5.0), ("2".to_string(), 3.0)];
+        assert_eq!(shown(&None), "(empty)");
         assert_eq!(
-            ordered_labels(&totals, true),
-            ["2", "9", "10"],
-            "numbers in number order"
+            shown(&Some("(empty)".into())),
+            "(empty)",
+            "written the same, kept apart by key"
         );
-        assert_eq!(ordered_labels(&totals, false), ["10", "2", "9"], "text by size");
     }
 }

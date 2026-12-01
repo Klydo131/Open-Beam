@@ -16,8 +16,9 @@ pub use filter::{Expr, FilterError};
 pub use metadata::{metadata_xml, service_document};
 pub use query::{plan, Plan, QueryError};
 pub use summary::{
-    plan_crosstab, plan_key_check, plan_link_check, plan_profile, plan_repeats, plan_rule, plan_rule_breakers,
-    plan_summary, plan_total, Aggregate, Bucket, RuleCheck, Summary, MAX_PROFILE_COLUMNS, PROFILE_WIDTH,
+    plan_cells, plan_groups, plan_key_check, plan_link_check, plan_profile, plan_repeats, plan_rule,
+    plan_rule_breakers, plan_summary, plan_total, Aggregate, Bucket, RuleCheck, Summary, MAX_PROFILE_COLUMNS,
+    PROFILE_WIDTH,
 };
 
 /// The subset of EDM primitive types Open Beam exposes.

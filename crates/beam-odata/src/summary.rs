@@ -88,16 +88,48 @@ fn label_sql(group: &crate::Property, bucket: Bucket) -> String {
     }
 }
 
-/// A two-way summary, as a pivot table shows it: one value per pair of
-/// `rows_by` and `columns_by` groups, and totals for each row, each column
-/// and everything. Totals are worked out from the rows themselves, never by
-/// adding up cells, so an average or a smallest value is right too. Returns
-/// `(row TEXT, column TEXT, value DOUBLE, level INTEGER)` rows, totals
-/// first: level 3 is the grand total, 2 a column's total, 1 a row's total
-/// and 0 a cell; a label is NULL where it is totalled over. At most
-/// `limit` rows, plus one to tell that more were left out.
+/// One group's totals for a pivot: `(label TEXT, value DOUBLE)` rows, the
+/// label NULL for rows where the group is empty (never written as text, so
+/// it cannot be confused with a value that reads "(empty)"). Dates and
+/// numbers come in their own order, text largest first; at most `limit`,
+/// plus one to tell that more were left out. Totals are worked out from the
+/// rows, never by adding cells, so they are right for averages too.
+pub fn plan_groups(
+    set: &EntitySet,
+    group_by: &str,
+    measure: Option<&str>,
+    aggregate: Aggregate,
+    bucket: Bucket,
+    filter_text: Option<&str>,
+    limit: u64,
+) -> Result<Summary, QueryError> {
+    let group = set
+        .property(group_by)
+        .ok_or_else(|| QueryError::UnknownProperty(group_by.to_string()))?;
+    let value = value_sql(set, measure, aggregate)?;
+    let label = label_sql(group, bucket);
+    let ordered = !matches!(group.edm, EdmType::String | EdmType::Boolean);
+    let order = if ordered {
+        format!("min({}) ASC NULLS LAST", quote_ident(&group.name))
+    } else {
+        "2 DESC NULLS LAST, 1 ASC NULLS LAST".to_string()
+    };
+    let mut params = Vec::new();
+    let where_sql = where_sql(set, filter_text, &mut params)?;
+    let sql = format!(
+        "SELECT {label} AS \"label\", CAST({value} AS DOUBLE) AS \"value\" FROM {}{where_sql} \
+         GROUP BY 1 ORDER BY {order} LIMIT {}",
+        set.from_sql(),
+        limit.saturating_add(1),
+    );
+    Ok(Summary { sql, params, ordered })
+}
+
+/// The cells of a pivot, only for the row and column groups shown:
+/// `(row TEXT, column TEXT, value DOUBLE)`, labels NULL for empty groups.
+/// `None` in `rows` or `columns` stands for the empty group.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_crosstab(
+pub fn plan_cells(
     set: &EntitySet,
     rows_by: &str,
     columns_by: &str,
@@ -105,7 +137,8 @@ pub fn plan_crosstab(
     aggregate: Aggregate,
     bucket: Bucket,
     filter_text: Option<&str>,
-    limit: u64,
+    rows: &[Option<String>],
+    columns: &[Option<String>],
 ) -> Result<Summary, QueryError> {
     let unknown = |name: &str| QueryError::UnknownProperty(name.to_string());
     let row = set.property(rows_by).ok_or_else(|| unknown(rows_by))?;
@@ -117,20 +150,34 @@ pub fn plan_crosstab(
     let (r, c) = (label_sql(row, bucket), label_sql(column, bucket));
     let mut params = Vec::new();
     let where_sql = where_sql(set, filter_text, &mut params)?;
+    // Only the groups shown, by their labels as text, the empty one apart.
+    let mut among = |labels: &[Option<String>], expr: &str| -> String {
+        let texts: Vec<&String> = labels.iter().flatten().collect();
+        let mut parts = Vec::new();
+        if !texts.is_empty() {
+            params.extend(texts.iter().map(|t| Literal::Text((*t).clone())));
+            parts.push(format!("{expr} IN ({})", vec!["?"; texts.len()].join(", ")));
+        }
+        if labels.iter().any(Option::is_none) {
+            parts.push(format!("{expr} IS NULL"));
+        }
+        if parts.is_empty() {
+            "FALSE".to_string()
+        } else {
+            format!("({})", parts.join(" OR "))
+        }
+    };
+    let (in_rows, in_columns) = (among(rows, "\"__pivot_row\""), among(columns, "\"__pivot_col\""));
     let sql = format!(
-        "SELECT CASE WHEN GROUPING(\"__pivot_row\") = 0 THEN coalesce(\"__pivot_row\", '(empty)') END, \
-                CASE WHEN GROUPING(\"__pivot_col\") = 0 THEN coalesce(\"__pivot_col\", '(empty)') END, \
-                CAST({value} AS DOUBLE), GROUPING(\"__pivot_row\", \"__pivot_col\") \
+        "SELECT \"__pivot_row\", \"__pivot_col\", CAST({value} AS DOUBLE) \
          FROM (SELECT *, {r} AS \"__pivot_row\", {c} AS \"__pivot_col\" FROM {}{where_sql}) AS labelled \
-         GROUP BY GROUPING SETS ((\"__pivot_row\", \"__pivot_col\"), (\"__pivot_row\"), (\"__pivot_col\"), ()) \
-         ORDER BY 4 DESC, 1 ASC NULLS FIRST, 2 ASC NULLS FIRST LIMIT {}",
+         WHERE {in_rows} AND {in_columns} GROUP BY 1, 2",
         set.from_sql(),
-        limit.saturating_add(1),
     );
     Ok(Summary {
         sql,
         params,
-        ordered: !matches!(row.edm, EdmType::String | EdmType::Boolean),
+        ordered: false,
     })
 }
 

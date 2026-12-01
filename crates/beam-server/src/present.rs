@@ -274,7 +274,7 @@ pub async fn svg(State(state): App, Path((name, file)): Path<(String, String)>, 
 
 /// Excel holds at most 32,767 characters in a cell; longer text is cut,
 /// and says so, rather than failing the whole file.
-fn fits_a_cell(text: &str) -> String {
+pub(crate) fn fits_a_cell(text: &str) -> String {
     const MAX: usize = 32_767;
     if text.chars().count() <= MAX {
         return text.to_string();

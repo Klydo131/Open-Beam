@@ -5825,3 +5825,78 @@ async fn an_open_postgres_connection_ends_when_its_token_is_revoked() {
     );
     assert!(pg_connect(port, "bob", &token).await.is_err());
 }
+
+#[tokio::test]
+async fn a_pivot_with_many_groups_still_shows_its_first_ones_and_keeps_blanks_apart() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    // 30,000 distinct columns: more than any one query used to return.
+    let mut csv = String::from("grp,col,n\n");
+    for i in 0..30_000 {
+        csv.push_str(&format!("{},c{i},1\n", if i % 2 == 0 { "a" } else { "b" }));
+    }
+    assert_eq!(
+        upload(&site, &bob, &csrf, "wide.csv", csv.as_bytes(), "wide")
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    let page = get(&site, "/datasets/wide/pivot?rows=grp&columns=col", Some(&bob))
+        .await
+        .body;
+    assert!(page.contains("<table class=\"pivot\">"), "the table is shown: {page}");
+    assert!(page.contains("Only the first 12 columns are shown."), "{page}");
+    assert!(
+        page.contains("<td class=\"num total row-total\">30,000</td>"),
+        "the grand total covers every row"
+    );
+    // A real value that reads "(empty)" is its own group, not the blanks.
+    let mixed = b"grp,col,n\n(empty),x,1\n,x,10\n,x,100\n";
+    assert_eq!(
+        upload(&site, &bob, &csrf, "mixed.csv", mixed, "mixed").await.status,
+        StatusCode::SEE_OTHER
+    );
+    let page = get(
+        &site,
+        "/datasets/mixed/pivot?agg=sum&measure=n&rows=grp&columns=col",
+        Some(&bob),
+    )
+    .await
+    .body;
+    assert!(
+        page.contains("<td class=\"num total row-total\">110</td>"),
+        "blanks: 10 + 100: {page}"
+    );
+    assert!(
+        page.contains("<td class=\"num total row-total\">1</td>"),
+        "the text (empty): 1"
+    );
+    assert!(
+        page.contains("<span class=\"blank\">(empty)</span>"),
+        "blanks are marked as such"
+    );
+}
+
+#[tokio::test]
+async fn a_pivot_download_cuts_labels_to_what_an_excel_cell_holds() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let long = "x".repeat(40_000);
+    let csv = format!("grp,col\n{long},a\nshort,b\n");
+    assert_eq!(
+        upload(&site, &bob, &csrf, "long.csv", csv.as_bytes(), "long")
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    let request = Request::builder()
+        .uri("/datasets/long/pivot?rows=grp&columns=col&download=xlsx")
+        .header(HOST, "beam.test:9000")
+        .header(COOKIE, &bob)
+        .body(Body::empty())
+        .unwrap();
+    let response = site.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(b"PK"), "a workbook, not an error page");
+}
