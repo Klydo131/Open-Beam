@@ -554,7 +554,7 @@ pub async fn dataset(
         ..TableQuery::default()
     };
 
-    let repeats = crate::model::repeat_notes(&state, &set.name).await;
+    let repeats = crate::model::repeat_notes(&state, &signed.session.account, &set.name).await;
     let body = html! {
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         (crate::learn::spot("download", "the Download buttons on the right give you exactly the rows on screen."))

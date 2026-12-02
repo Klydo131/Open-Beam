@@ -217,11 +217,12 @@ fn pairs(arguments: &Value, allowed: &[&str]) -> Result<Vec<(String, String)>, a
 /// answering from it can say so. Only after the account could read it.
 async fn with_repeat_notes(
     state: &Arc<AppState>,
+    account: &beam_accounts::Account,
     name: &str,
     outcome: Result<Value, api::ApiError>,
 ) -> Result<Value, api::ApiError> {
     let mut body = outcome?;
-    let notes = crate::model::repeat_notes(state, name).await;
+    let notes = crate::model::repeat_notes(state, account, name).await;
     if !notes.is_empty() {
         if let Some(object) = body.as_object_mut() {
             object.insert("notes".into(), json!(notes));
@@ -240,7 +241,15 @@ async fn call_tool(state: &Arc<AppState>, viewer: &Viewer, params: &Value) -> Re
         Some("get_metric") => crate::model::metric(state, account, &arguments).await,
         Some("describe_dataset") => api::dataset(state, account, &name()),
         Some("query_rows") => match pairs(&arguments, &["filter", "select", "orderby", "top", "skip", "count"]) {
-            Ok(options) => with_repeat_notes(state, &name(), query_rows(state, account, &name(), options).await).await,
+            Ok(options) => {
+                with_repeat_notes(
+                    state,
+                    account,
+                    &name(),
+                    query_rows(state, account, &name(), options).await,
+                )
+                .await
+            }
             Err(error) => Err(error),
         },
         Some("answer_verified_question") => match arguments.get("id").and_then(Value::as_i64) {
@@ -253,7 +262,13 @@ async fn call_tool(state: &Arc<AppState>, viewer: &Viewer, params: &Value) -> Re
         Some("list_watches") => Ok(json!({ "watches": api::watches(state, account) })),
         Some("summarize_dataset") => match pairs(&arguments, &["group", "aggregate", "measure", "bucket", "filter"]) {
             Ok(options) => {
-                with_repeat_notes(state, &name(), api::summary(state, account, &name(), &options).await).await
+                with_repeat_notes(
+                    state,
+                    account,
+                    &name(),
+                    api::summary(state, account, &name(), &options).await,
+                )
+                .await
             }
             Err(error) => Err(error),
         },

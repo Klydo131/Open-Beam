@@ -5964,3 +5964,42 @@ async fn small_formula_and_page_details_behave_as_a_spreadsheet_user_expects() {
     .body;
     assert!(plain.contains("Save as a verified question"));
 }
+
+#[tokio::test]
+async fn a_repeat_note_goes_only_to_those_who_may_read_the_dataset_it_is_about() {
+    let model = r#"
+        [[object]]
+        name = "Market"
+        dataset = "sales"
+        key = "region"
+
+        [[object]]
+        name = "Item"
+        dataset = "many"
+        key = "label"
+
+        [[link]]
+        name = "sold_as"
+        from = "Item"
+        to = "Market"
+        column = "label"
+    "#;
+    let site = site_with_model(false, 50, Some(model));
+    let bob = site.state.accounts.find("bob").unwrap().unwrap();
+    let joined_only = vec!["many_with_sales".to_string()];
+    let (_, limited) = site
+        .state
+        .accounts
+        .create_scoped_token(bob.id, "j", Some(30), Some(&joined_only))
+        .unwrap();
+    let (_, open) = site.state.accounts.create_token(bob.id, "all").unwrap();
+    let args = json!({ "name": "many_with_sales", "top": 1 });
+    assert!(mcp_call(&site, &limited, "query_rows", args.clone())
+        .await
+        .get("notes")
+        .is_none());
+    assert!(mcp_call(&site, &open, "query_rows", args).await["notes"][0]
+        .as_str()
+        .unwrap()
+        .contains("repeats a Market key"));
+}

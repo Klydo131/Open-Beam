@@ -143,12 +143,22 @@ pub async fn review(
             None => readings.push((suggestion.column.clone(), vec![suggestion])),
         }
     }
-    let Ok(Ok(preview)) = preview else {
-        return message_page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "This draft cannot be read",
-            "Discard it from the Datasets page and add the file again.",
-        );
+    let preview = match preview {
+        Ok(Ok(preview)) => preview,
+        Ok(Err(beam_engine::EngineError::TimedOut | beam_engine::EngineError::Busy)) => {
+            return message_page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "This draft took too long to check",
+                "Reading the whole file took longer than one query may. Try again when the server is less busy, or add a smaller file, or the same data as Parquet, which reads much faster.",
+            )
+        }
+        _ => {
+            return message_page(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "This draft cannot be read",
+                "Discard it from the Datasets page and add the file again.",
+            )
+        }
     };
     let name = query
         .get("name")

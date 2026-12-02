@@ -867,10 +867,16 @@ pub async fn measure(state: &Arc<AppState>, model: &Model, examples: bool) -> Ch
 /// What joining quietly decides for `dataset`: when it is a link's joined
 /// dataset and the linked object's key repeats, only the first matching
 /// row is used, which changes the looked-up values without any error.
-pub async fn repeat_notes(state: &Arc<AppState>, dataset: &str) -> Vec<String> {
+/// Only for an `account` that may read the linked dataset the note is
+/// about: a token limited to the joined dataset learns nothing of the other.
+pub async fn repeat_notes(state: &Arc<AppState>, account: &beam_accounts::Account, dataset: &str) -> Vec<String> {
     let Some(model) = state.model() else {
         return Vec::new();
     };
+    let readable: Vec<String> = crate::catalog::visible(state, account)
+        .into_iter()
+        .map(|e| e.set.name)
+        .collect();
     if !model.links.iter().any(|l| model.joined(l) == dataset) {
         return Vec::new();
     }
@@ -882,6 +888,9 @@ pub async fn repeat_notes(state: &Arc<AppState>, dataset: &str) -> Vec<String> {
         .filter_map(|l| {
             let index = model.objects.iter().position(|o| o.name == l.to)?;
             let to = &model.objects[index];
+            if !readable.contains(&to.dataset) {
+                return None;
+            }
             let [rows, distinct, empty] = checks.keys.get(index).copied().flatten()?;
             let repeated = rows - distinct - empty;
             (repeated > 0.0).then(|| {

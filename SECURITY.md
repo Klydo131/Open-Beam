@@ -73,6 +73,10 @@ Against attacks that need no account:
   that passwords and session cookies are never sent in the clear. Setting
   `public_url` is also what lets sign-in and other forms work when the proxy
   passes on a different host name than the one in the browser.
+- **Checking a new upload runs as a query.** Reading the whole file for
+  the review page, and the readings it offers, run under the query time
+  limit and in the places for running queries, so a large file or a
+  reloaded page cannot hold the engine for longer than one query may.
 - **Uploaded files are parsed on the server.** CSV and Parquet are read by
   DuckDB and Excel workbooks by `calamine`. Uploads are limited in size, and
   workbooks that declare more than 256 MB unpacked are refused, but a declared

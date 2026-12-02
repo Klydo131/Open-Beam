@@ -541,13 +541,17 @@ impl Engine {
         };
         // On a connection of its own, so reading the file holds no one up.
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
-        let dataset = {
+        // Reading the whole file to choose column types is the slow part:
+        // it runs under the time limit and in a place for running queries,
+        // like every other query, so reloading a review page cannot hold
+        // the engine for longer than one query may.
+        let dataset = self.within_time_limit(&conn, "upload preview", || {
             // As a new upload will be read: dates whose order is not known
             // stay text, to be read once the owner says which.
             let base = Self::strict_dates(&conn, &file_path, &base, format)?;
             let source = positioned_source(&conn, &base, Cleaning::default())?;
-            create_view(&conn, &spec, &source)?
-        };
+            create_view(&conn, &spec, &source)
+        })?;
         let result = self.describe_preview(&name, &dataset, limit);
         let _ = conn.execute_batch(&format!("DROP VIEW IF EXISTS {}", quote_ident(&name)));
         result
@@ -1786,6 +1790,29 @@ mod tests {
             ..Default::default()
         };
         assert!(engine.add_upload_cleaned("wrong", "r.csv", Format::Csv, wrong).is_err());
+    }
+
+    #[test]
+    fn a_preview_is_read_under_the_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = dir.path().join("uploads");
+        let engine = Engine::open_with_uploads(&[], Some(&uploads)).unwrap();
+        let mut text = String::from("a,b\n");
+        for n in 0..300_000 {
+            text.push_str(&format!("{n},x{n}\n"));
+        }
+        fs::write(uploads.join("p.csv"), text).unwrap();
+        engine.set_query_timeout(std::time::Duration::from_millis(1));
+        assert!(matches!(
+            engine.preview("p.csv", Format::Csv, 5),
+            Err(EngineError::TimedOut)
+        ));
+        engine.set_query_timeout(std::time::Duration::from_secs(30));
+        // Reading the file is itself one of the counted, limited queries,
+        // besides the three that describe it.
+        let before = engine.stats().queries_total;
+        assert_eq!(engine.preview("p.csv", Format::Csv, 5).unwrap().row_count, 300_000);
+        assert_eq!(engine.stats().queries_total - before, 4);
     }
 
     #[test]
