@@ -32,3 +32,13 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# DuckDB is C++ built by libduckdb-sys's build script. In the dev profile it
+# would be compiled at -O0 with DuckDB's own DEBUG checks switched on, which
+# makes every query many times slower than in a release build. Tests that read
+# a large file under the 30-second time limit then fail on a busy CI machine,
+# though the same code is fast in production. Build DuckDB as a release would:
+# optimised, with DEBUG off (NDEBUG). Our own crates stay unoptimised.
+[profile.dev.package.libduckdb-sys]
+opt-level = 3
+debug = false
