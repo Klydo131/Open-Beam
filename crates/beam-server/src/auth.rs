@@ -397,6 +397,19 @@ async fn admit(
     let Some((username, password)) = basic_credentials(headers) else {
         return Ok(None);
     };
+    // Excel and Power BI only offer a username and password. A personal
+    // API token given as the password signs in as its own account, with the
+    // token's dataset limit and expiry, so the account password need not be
+    // stored in a workbook. The username must be the token's account; if it
+    // is not, or the token is not valid, this falls through to the password
+    // check and counts as a failed attempt.
+    if password.starts_with(beam_accounts::TOKEN_PREFIX) {
+        if let Some(account) = state.accounts.token_account(&password).ok().flatten() {
+            if account.username.eq_ignore_ascii_case(&username) {
+                return Ok(Some(account));
+            }
+        }
+    }
     let mut hasher = Sha256::new();
     hasher.update(username.as_bytes());
     hasher.update([0]);

@@ -6084,3 +6084,49 @@ async fn a_verified_answer_says_when_the_data_has_changed_since() {
     assert_eq!(older["check"]["state"], "not_recorded");
     assert_eq!(older["still_verified"], false);
 }
+
+#[tokio::test]
+async fn excel_can_sign_in_to_the_feed_with_a_token_as_the_password() {
+    let site = site(false, 100);
+    let bob = site.state.accounts.find("bob").unwrap().unwrap();
+    let only_sales = vec!["sales".to_string()];
+    let (id, token) = site
+        .state
+        .accounts
+        .create_scoped_token(bob.id, "excel", Some(30), Some(&only_sales))
+        .unwrap();
+    fn as_bob(password: &str) -> Call<'_> {
+        Call {
+            basic: Some(("bob", password)),
+            ..Call::default()
+        }
+    }
+    let listed = call(&site, "GET", "/odata/", as_bob(&token)).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert!(listed.body.contains("\"sales\""), "{}", listed.body);
+    let everything = feed(&site, "/odata/").await.body;
+    assert!(
+        everything.len() > listed.body.len(),
+        "the token's dataset limit holds: {everything}"
+    );
+    assert_eq!(
+        call(&site, "GET", "/odata/sales", as_bob(&token)).await.status,
+        StatusCode::OK
+    );
+
+    // Someone else's name with bob's token is refused.
+    let as_ada = Call {
+        basic: Some(("ada", token.as_str())),
+        ..Call::default()
+    };
+    assert_eq!(
+        call(&site, "GET", "/odata/", as_ada).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    // A revoked token stops working at once.
+    site.state.accounts.revoke_token(bob.id, id.id).unwrap();
+    assert_eq!(
+        call(&site, "GET", "/odata/", as_bob(&token)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}

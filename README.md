@@ -127,7 +127,10 @@ for you, and a C++ compiler. Full instructions for Windows, macOS and Linux are 
 4. Open the address in your browser and create the administrator account.
 
 5. To use the data elsewhere, connect a tool to the feed address and sign in
-   with **Basic** using your Open Beam username and password.
+   with **Basic** using your Open Beam username and password. Better: make
+   an API token under Settings (limited to the datasets the workbook needs,
+   with an expiry) and use it as the password, so your real password is not
+   saved in the workbook and the token can be revoked on its own.
    - **Excel:** Data → Get Data → From Other Sources → From OData Feed.
    - **Power BI Desktop:** Get Data → OData feed.
 

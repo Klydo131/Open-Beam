@@ -532,7 +532,7 @@ pub async fn home(State(state): App, Query(query): Query<HashMap<String, String>
             ol {
                 li { "In Excel, choose Data > Get Data > From Other Sources > From OData Feed. In Power BI Desktop, choose Get Data > OData feed." }
                 li { "Enter this address: " code { (feed_url) } }
-                li { "When asked how to sign in, choose " strong { "Basic" } " and enter your Open Beam username and password." }
+                li { "When asked how to sign in, choose " strong { "Basic" } " and enter your Open Beam username. For the password, an API token from Settings is safer than your own password: it can be limited to some datasets, expire, and be revoked." }
             }
             p.hint { "You will see the same datasets there as here. To download one view instead, use " strong { "Download Excel" } " on its page." }
         }

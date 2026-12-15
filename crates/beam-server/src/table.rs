@@ -679,7 +679,7 @@ pub async fn dataset(
                     strong { "Power BI" }
                     span {
                         "On Windows, open " a href={ "/datasets/" (set.name) "/power-bi.pbids" } download { "this connection file" } " in Power BI Desktop, or choose Get Data > OData feed and enter "
-                        code { (feed::base_url(&state, &headers)) "/odata/" } ". Sign in with Basic using your Open Beam username and password, then tick " strong { (set.name) } ". It stays up to date when you refresh."
+                        code { (feed::base_url(&state, &headers)) "/odata/" } ". Sign in with Basic using your Open Beam username and, as the password, an API token from Settings (or your password), then tick " strong { (set.name) } ". It stays up to date when you refresh."
                     }
                 }
             }
