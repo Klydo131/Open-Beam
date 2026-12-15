@@ -1830,7 +1830,9 @@ mod tests {
             engine.read_as_suggestions("big.csv", Format::Csv),
             Err(EngineError::TimedOut)
         ));
-        engine.set_query_timeout(std::time::Duration::from_secs(30));
+        // Only that a generous limit lets it finish: shared CI runners can
+        // take well over 30 s for this in a debug build.
+        engine.set_query_timeout(std::time::Duration::from_secs(600));
         assert!(!engine.read_as_suggestions("big.csv", Format::Csv).unwrap().is_empty());
     }
 
