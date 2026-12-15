@@ -6185,3 +6185,87 @@ async fn every_read_through_the_api_feed_or_mcp_is_in_the_audit_record() {
     let text = format!("{lines:?}");
     assert!(!text.contains(&token), "no token in the record");
 }
+
+/// Random tables, checked against sums worked out here: the pivot's grand
+/// total and the summary's group totals equal the rows added up, and the
+/// rows a filter returns are the rows the summary says it counted. Seeded,
+/// so a failure repeats.
+#[tokio::test]
+async fn pivot_summary_and_filter_agree_with_the_rows_on_random_tables() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let token = new_token(&site, &bob, &csrf, "p").await;
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % below
+    };
+    for round in 0..8 {
+        let count = 1 + next(25) as usize;
+        let rows: Vec<(char, char, i64)> = (0..count)
+            .map(|_| {
+                let g = ['a', 'b', 'c'][next(3) as usize];
+                let h = ['x', 'y'][next(2) as usize];
+                (g, h, next(31) as i64)
+            })
+            .collect();
+        let mut csv = String::from("g,h,n\n");
+        for (g, h, n) in &rows {
+            csv.push_str(&format!("{g},{h},{n}\n"));
+        }
+        let name = format!("prop{round}");
+        let saved = upload(&site, &bob, &csrf, "p.csv", csv.as_bytes(), &name).await;
+        assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+
+        let total: i64 = rows.iter().map(|r| r.2).sum();
+        let pivot = get(
+            &site,
+            &format!("/datasets/{name}/pivot?agg=sum&measure=n&rows=g&columns=h"),
+            Some(&bob),
+        )
+        .await;
+        assert_eq!(pivot.status, StatusCode::OK);
+        let marker = "row-total\">";
+        let at = pivot.body.rfind(marker).expect("a grand total") + marker.len();
+        let shown = &pivot.body[at..at + pivot.body[at..].find('<').unwrap()];
+        assert_eq!(shown, total.to_string(), "round {round}: {csv}");
+
+        let summary = bearer(
+            &site,
+            &format!("/api/v1/datasets/{name}/summary?group=g&aggregate=sum&measure=n"),
+            &token,
+        )
+        .await
+        .json();
+        for group in summary["groups"].as_array().unwrap() {
+            let label = group["label"].as_str().unwrap();
+            let expected: i64 = rows.iter().filter(|r| r.0.to_string() == label).map(|r| r.2).sum();
+            assert_eq!(
+                group["value"].as_f64(),
+                Some(expected as f64),
+                "round {round}, group {label}"
+            );
+        }
+
+        let filter = "g%20eq%20'a'";
+        let listed = bearer(
+            &site,
+            &format!("/api/v1/datasets/{name}/rows?filter={filter}&count=true"),
+            &token,
+        )
+        .await
+        .json();
+        let counted = bearer(
+            &site,
+            &format!("/api/v1/datasets/{name}/summary?group=h&filter={filter}"),
+            &token,
+        )
+        .await
+        .json();
+        let a_rows = rows.iter().filter(|r| r.0 == 'a').count();
+        assert_eq!(listed["count"].as_u64(), Some(a_rows as u64), "round {round}: {listed}");
+        assert_eq!(counted["rows_counted"].as_f64(), Some(a_rows as f64), "round {round}");
+    }
+}
