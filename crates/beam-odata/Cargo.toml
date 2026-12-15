@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "beam-odata"
 description = "OData v4 query-option parsing, SQL planning and payload shaping for Open Beam."
 version.workspace = true

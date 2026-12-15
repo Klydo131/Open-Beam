@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "beam-accounts"
 description = "Accounts, roles and sessions for Open Beam, stored in a local SQLite file."
 version.workspace = true

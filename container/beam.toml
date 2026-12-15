@@ -1,0 +1,7 @@
+# Settings inside the container image. Everything Open Beam keeps lives in
+# /data, which should be a volume. It listens on every interface inside the
+# container, so it refuses to start until an administrator exists (see the
+# install guide). Mount your own file over this one to add datasets.
+bind = "0.0.0.0:8787"
+accounts = "/data/beam-accounts.sqlite"
+uploads = "/data/uploads"

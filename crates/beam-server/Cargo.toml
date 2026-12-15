@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "beam-server"
 description = "The `beam` binary: serves Open Beam datasets to Excel, Power BI and other clients."
 version.workspace = true

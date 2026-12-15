@@ -7,3 +7,4 @@
 *.duckdb.wal
 .env
 /beam-uploads/
+sbom.json

@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "beam-engine"
 description = "Embedded analytical engine for Open Beam: dataset catalog and read-only query execution."
 version.workspace = true
