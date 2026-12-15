@@ -107,7 +107,12 @@ with [axum](https://github.com/tokio-rs/axum).
   stored in the accounts file beside the dataset's name, and removed with
   the dataset, so a new dataset never inherits what was written about an
   older one of the same name. A verified question stores chart settings,
-  not a result, and is answered through the same planner every time. Watches
+  not a result, and is answered through the same planner every time. It
+  also keeps the row count and a SHA-256 fingerprint of the answer as it was
+  verified; when today's answer differs, the API, MCP and slides say the
+  data has changed since, and `still_verified` is false. Every summary,
+  metric and verified answer carries a `provenance` object, in which only an
+  unchanged verified answer is `verified: true`. Watches
   run hourly through the same planners: a total, the last two periods of a
   grouped summary, or a count of key combinations that repeat. No model is
   involved; an assistant reads the descriptions and verified answers through

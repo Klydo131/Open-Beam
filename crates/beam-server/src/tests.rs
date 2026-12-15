@@ -2359,7 +2359,7 @@ async fn every_documented_api_address_answers() {
     let question = site
         .state
         .accounts
-        .add_question("sales", "Orders by region", "group=region", ada.id)
+        .add_question("sales", "Orders by region", "group=region", ada.id, None)
         .unwrap();
     for path in crate::api::DOCUMENTED_PATHS {
         let uri = path.replace("{name}", "sales").replace("{id}", &question.to_string())
@@ -6002,4 +6002,85 @@ async fn a_repeat_note_goes_only_to_those_who_may_read_the_dataset_it_is_about()
         .as_str()
         .unwrap()
         .contains("repeats a Market key"));
+}
+
+#[tokio::test]
+async fn a_verified_answer_says_when_the_data_has_changed_since() {
+    let site = site(false, 100);
+    let (ada, csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let question = [
+        ("question", "Sales by region"),
+        ("group", "region"),
+        ("agg", "sum"),
+        ("measure", "amount"),
+    ];
+    let saved = submit(&site, &ada, &csrf, "/datasets/sales/questions", &question).await;
+    assert_eq!(saved.location(), "/datasets/sales/about?ok=question");
+    let (bob, bob_csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let token = new_token(&site, &bob, &bob_csrf, "t").await;
+
+    let fresh = bearer(&site, "/api/v1/datasets/sales/questions/1", &token).await.json();
+    assert_eq!(fresh["check"]["state"], "unchanged", "{fresh}");
+    assert_eq!(fresh["still_verified"], true);
+    assert_eq!(fresh["check"]["rows_when_verified"], 4);
+    assert_eq!(fresh["answer"]["provenance"]["kind"], "verified_question");
+    assert_eq!(fresh["answer"]["provenance"]["verified"], true);
+    let ad_hoc = bearer(&site, "/api/v1/datasets/sales/summary?group=region", &token)
+        .await
+        .json();
+    assert_eq!(ad_hoc["provenance"]["kind"], "ad_hoc");
+    assert_eq!(ad_hoc["provenance"]["verified"], false);
+    assert_eq!(ad_hoc["provenance"]["dataset"], "sales");
+
+    // The same question, but verified when the answer was different.
+    let accounts = &site.state.accounts;
+    let ada_id = accounts
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.username == "ada")
+        .unwrap()
+        .id;
+    let stale = accounts
+        .add_question(
+            "sales",
+            "Old",
+            "group=region&agg=sum&measure=amount",
+            ada_id,
+            Some((3, "different")),
+        )
+        .unwrap();
+    let old = bearer(&site, &format!("/api/v1/datasets/sales/questions/{stale}"), &token)
+        .await
+        .json();
+    assert_eq!(old["check"]["state"], "data_changed", "{old}");
+    assert_eq!(old["still_verified"], false);
+    assert_eq!(
+        old["answer"]["provenance"]["verified"], false,
+        "a changed answer is not called verified"
+    );
+    assert_eq!(
+        (
+            old["check"]["rows_when_verified"].as_i64(),
+            old["check"]["rows_now"].as_i64()
+        ),
+        (Some(3), Some(4))
+    );
+    let deck = get(&site, "/datasets/sales/present", Some(&bob)).await;
+    assert!(
+        deck.body
+            .contains("The data has changed since this was verified (3 rows then, 4 now)"),
+        "{}",
+        deck.body
+    );
+
+    // Saved before answers were recorded: said plainly, not called fresh.
+    let unknown = accounts
+        .add_question("sales", "Older", "group=region", ada_id, None)
+        .unwrap();
+    let older = bearer(&site, &format!("/api/v1/datasets/sales/questions/{unknown}"), &token)
+        .await
+        .json();
+    assert_eq!(older["check"]["state"], "not_recorded");
+    assert_eq!(older["still_verified"], false);
 }

@@ -136,11 +136,22 @@ pub async fn answer_question(state: &Arc<AppState>, account: &Account, name: &st
             format!("This question no longer fits the data: {message} Ask the dataset's owner to check it."),
         )
     })?;
-    let answer = summary(state, account, &entry.set.name, &options).await?;
+    let mut answer = summary(state, account, &entry.set.name, &options).await?;
+    let check = crate::curate::freshness(&question, &answer);
+    let filter = options.iter().find(|(k, _)| k == "filter").map(|(_, v)| v.as_str());
+    answer["provenance"] = provenance(
+        "verified_question",
+        &entry.set.name,
+        filter,
+        answer["rows_counted"].as_f64().unwrap_or(0.0),
+        check["state"] == "unchanged",
+    );
     Ok(json!({
         "question": question.question,
         "verified_by": question.approved_by,
         "verified_at": question.approved_at,
+        "still_verified": check["state"] == "unchanged",
+        "check": check,
         "computed_with": Value::Object(options.into_iter().map(|(k, v)| (k, Value::String(v))).collect()),
         "answer": answer,
     }))
@@ -306,7 +317,27 @@ pub async fn summary(
         "rows_counted": rows,
         "worked_out_as": worked_out(pairs, rows),
         "query": query,
+        "provenance": provenance("ad_hoc", &entry.set.name, get("filter"), rows, false),
     }))
+}
+
+/// Where a number came from, in a form a program can check: what kind of
+/// answer it is, from which dataset and rows, when, and whether anyone
+/// responsible for the data has verified it. Only a verified question whose
+/// answer has not changed since is `verified`; everything else, an AI's own
+/// question included, is marked as not verified.
+pub fn provenance(kind: &str, dataset: &str, filter: Option<&str>, rows: f64, verified: bool) -> Value {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    json!({
+        "kind": kind,
+        "verified": verified,
+        "dataset": dataset,
+        "filter": filter,
+        "rows_counted": rows,
+        "computed_at": crate::net::rfc3339(seconds),
+    })
 }
 
 /// How many rows an answer was worked out from: a fact anyone can check
@@ -554,6 +585,11 @@ fn openapi_document() -> Value {
             ], "responses": { "200": ok("Answer, with who verified it and how it is computed", json!({ "type": "object", "properties": {
                 "question": { "type": "string" }, "verified_by": { "type": ["string", "null"] }, "verified_at": { "type": "string" },
                 "computed_with": { "type": "object" }, "answer": { "$ref": "#/components/schemas/Summary" },
+                "still_verified": { "type": "boolean", "description": "False when the answer differs from the one that was verified" },
+                "check": { "type": "object", "properties": {
+                    "state": { "enum": ["unchanged", "data_changed", "not_recorded"] },
+                    "rows_when_verified": { "type": "integer" }, "rows_now": { "type": "integer" }, "says": { "type": "string" },
+                } },
             } })), "404": error, "409": error, "503": error } } },
             "/api/v1/watches": { "get": { "summary": "Watches on datasets you can see, alerts first", "responses": { "200": ok("Watches", json!({ "type": "array", "items": { "type": "object", "properties": {
                 "id": { "type": "integer" }, "dataset": { "type": "string" }, "name": { "type": "string" },
@@ -583,6 +619,18 @@ fn openapi_document() -> Value {
                 "Summary": { "type": "object", "properties": {
                     "groups": { "type": "array", "items": { "type": "object", "properties": { "label": { "type": "string" }, "value": { "type": "number" } } } },
                     "truncated": { "type": "boolean" },
+                    "rows_counted": { "type": "number" },
+                    "worked_out_as": { "type": "string" },
+                    "query": { "type": "string" },
+                    "provenance": { "$ref": "#/components/schemas/Provenance" },
+                } },
+                "Provenance": { "type": "object", "description": "Where the number came from. Only a verified question whose answer is unchanged since it was verified has verified: true.", "properties": {
+                    "kind": { "enum": ["ad_hoc", "metric", "verified_question"] },
+                    "verified": { "type": "boolean" },
+                    "dataset": { "type": "string" },
+                    "filter": { "type": ["string", "null"] },
+                    "rows_counted": { "type": "number" },
+                    "computed_at": { "type": "string", "format": "date-time" },
                 } },
             },
         },

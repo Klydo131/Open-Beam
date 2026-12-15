@@ -20,7 +20,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Form;
-use beam_accounts::{Account, AccountError, Role, Watch, WatchKind, WatchStatus};
+use beam_accounts::{Account, AccountError, Question, Role, Watch, WatchKind, WatchStatus};
 use beam_odata::{Aggregate, Bucket, EdmType, EntitySet, Property};
 use maud::{html, Markup};
 use serde_json::{json, Value};
@@ -145,6 +145,45 @@ pub fn question_options(set: &EntitySet, settings: &str) -> Result<Pairs, String
         out.push(("filter".into(), filter));
     }
     Ok(out)
+}
+
+/// Rows an answer was worked out from.
+pub fn answer_rows(answer: &Value) -> i64 {
+    answer["rows_counted"].as_f64().unwrap_or(0.0) as i64
+}
+
+/// A fingerprint of an answer's result: the groups and their values.
+pub fn answer_digest(answer: &Value) -> String {
+    crate::model_edit::digest(&answer["groups"].to_string())
+}
+
+/// Whether a verified question still gives the answer that was checked.
+/// `unchanged` means the same result from the same number of rows;
+/// `data_changed` means the result or the rows differ, so the answer is
+/// no longer the one someone verified and should be checked again.
+pub fn freshness(question: &Question, answer: &Value) -> Value {
+    let rows_now = answer_rows(answer);
+    match &question.verified {
+        None => json!({
+            "state": "not_recorded",
+            "rows_now": rows_now,
+            "says": "This question was verified before Open Beam recorded the answer, so a change to the data cannot be detected.",
+        }),
+        Some((rows, digest)) if *rows == rows_now && *digest == answer_digest(answer) => json!({
+            "state": "unchanged",
+            "rows_when_verified": rows,
+            "rows_now": rows_now,
+            "says": "Same answer, from the same rows, as when it was verified.",
+        }),
+        Some((rows, _)) => json!({
+            "state": "data_changed",
+            "rows_when_verified": rows,
+            "rows_now": rows_now,
+            "says": format!(
+                "The data has changed since this was verified ({rows} rows then, {rows_now} now). Ask the dataset's owner to check it again."
+            ),
+        }),
+    }
 }
 
 // ------------------------------------------------------------- running watches
@@ -851,11 +890,19 @@ pub async fn add_question(
     if !usable {
         return redirect(&format!("{base}?error=failed"));
     }
+    // Record the answer as it was checked, so a later change to the data
+    // shows instead of passing silently under the "verified" mark.
+    let checked = match question_options(set, &settings) {
+        Ok(options) => crate::api::summary(&state, &account, &set.name, &options).await.ok(),
+        Err(_) => None,
+    };
+    let fingerprint = checked.as_ref().map(|a| (answer_rows(a), answer_digest(a)));
     match state.accounts.add_question(
         &set.name,
         setting(&form, "question").unwrap_or(""),
         &settings,
         account.id,
+        fingerprint.as_ref().map(|(rows, digest)| (*rows, digest.as_str())),
     ) {
         Ok(_) => redirect(&format!("{base}?ok=question")),
         Err(e) => redirect(&format!("{base}?error={}", error_code(&e))),

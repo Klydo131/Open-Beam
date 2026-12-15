@@ -1048,6 +1048,8 @@ pub async fn metric(
     if let (Some(answer), Some(value)) = (answer.as_object_mut(), value.as_object()) {
         answer.extend(value.clone());
     }
+    // The definition is agreed in the model; the number itself is not checked.
+    answer["provenance"] = crate::api::provenance("metric", &dataset, text("filter"), rows, false);
     Ok(answer)
 }
 

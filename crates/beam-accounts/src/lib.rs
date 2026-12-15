@@ -434,6 +434,8 @@ impl Store {
             ("uploads", "strict_dates", "INTEGER NOT NULL DEFAULT 0"),
             ("api_tokens", "expires_at", "TEXT"),
             ("api_tokens", "datasets", "TEXT"),
+            ("questions", "verified_rows", "INTEGER"),
+            ("questions", "verified_digest", "TEXT"),
         ] {
             let existing: Vec<String> = conn
                 .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?
@@ -1350,6 +1352,10 @@ pub struct Question {
     pub settings: String,
     pub approved_by: Option<String>,
     pub approved_at: String,
+    /// What the answer was when it was verified: rows counted and a
+    /// fingerprint of the result. `None` for questions saved before this
+    /// was recorded.
+    pub verified: Option<(i64, String)>,
 }
 
 /// What a watch checks.
@@ -1515,7 +1521,8 @@ impl Store {
     pub fn questions(&self, dataset: &str) -> Result<Vec<Question>, AccountError> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT q.id, q.dataset, q.question, q.settings, a.username, q.approved_at FROM questions q \
+            "SELECT q.id, q.dataset, q.question, q.settings, a.username, q.approved_at, q.verified_rows, \
+             q.verified_digest FROM questions q \
              LEFT JOIN accounts a ON a.id = q.approved_by WHERE q.dataset = ?1 ORDER BY q.id",
         )?;
         let questions = statement
@@ -1527,13 +1534,26 @@ impl Store {
                     settings: row.get(3)?,
                     approved_by: row.get(4)?,
                     approved_at: row.get(5)?,
+                    verified: match (row.get::<_, Option<i64>>(6)?, row.get::<_, Option<String>>(7)?) {
+                        (Some(rows), Some(digest)) => Some((rows, digest)),
+                        _ => None,
+                    },
                 })
             })?
             .collect::<Result<_, _>>()?;
         Ok(questions)
     }
 
-    pub fn add_question(&self, dataset: &str, question: &str, settings: &str, by: i64) -> Result<i64, AccountError> {
+    /// `verified` is the answer as it was checked: rows counted and a
+    /// fingerprint of the result, so a later change to the data shows.
+    pub fn add_question(
+        &self,
+        dataset: &str,
+        question: &str,
+        settings: &str,
+        by: i64,
+        verified: Option<(i64, &str)>,
+    ) -> Result<i64, AccountError> {
         let question = clean_text(question, MAX_TITLE_CHARS, false)?;
         if question.is_empty() || settings.len() > MAX_SETTINGS_BYTES {
             return Err(AccountError::InvalidText);
@@ -1546,8 +1566,16 @@ impl Store {
             return Err(AccountError::TooMany("verified questions"));
         }
         conn.execute(
-            "INSERT INTO questions (dataset, question, settings, approved_by) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![dataset, question, settings, by],
+            "INSERT INTO questions (dataset, question, settings, approved_by, verified_rows, verified_digest) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                dataset,
+                question,
+                settings,
+                by,
+                verified.map(|v| v.0),
+                verified.map(|v| v.1)
+            ],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -1919,12 +1947,12 @@ mod tests {
             Err(AccountError::InvalidText)
         ));
         assert!(matches!(
-            store.add_question("budget", "Total?\u{7}", "group=team", admin.id),
+            store.add_question("budget", "Total?\u{7}", "group=team", admin.id, None),
             Err(AccountError::InvalidText)
         ));
 
         let question = store
-            .add_question("budget", "Spending by team", "group=team&agg=sum", admin.id)
+            .add_question("budget", "Spending by team", "group=team&agg=sum", admin.id, None)
             .unwrap();
         let watch = store
             .add_watch(
@@ -1970,7 +1998,7 @@ mod tests {
             Err(AccountError::InvalidText)
         ));
         assert!(matches!(
-            store.add_question("budget", "big", &huge, admin.id),
+            store.add_question("budget", "big", &huge, admin.id, None),
             Err(AccountError::InvalidText)
         ));
         for n in 0..MAX_WATCHES {
@@ -1988,11 +2016,11 @@ mod tests {
         );
         for n in 0..MAX_PER_DATASET {
             store
-                .add_question("full", &format!("q{n}"), "group=a", admin.id)
+                .add_question("full", &format!("q{n}"), "group=a", admin.id, None)
                 .unwrap();
         }
         assert!(matches!(
-            store.add_question("full", "one more", "group=a", admin.id),
+            store.add_question("full", "one more", "group=a", admin.id, None),
             Err(AccountError::TooMany(_))
         ));
     }

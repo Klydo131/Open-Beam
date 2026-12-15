@@ -65,7 +65,11 @@ async fn drawn(
     let limit = crate::chart::point_limit(ordered);
     let cut = points.len() > limit;
     points.truncate(limit);
-    let facts = answer["worked_out_as"].as_str().unwrap_or_default().to_string();
+    let mut facts = answer["worked_out_as"].as_str().unwrap_or_default().to_string();
+    let check = crate::curate::freshness(question, &answer);
+    if check["state"] == "data_changed" {
+        facts = format!("{facts} {}", check["says"].as_str().unwrap_or_default());
+    }
     Ok((points, line, cut, facts))
 }
 
@@ -425,6 +429,7 @@ mod tests {
             settings: String::new(),
             approved_by: None,
             approved_at: "2026-11-25 00:00:00".into(),
+            verified: None,
         };
         let long = "x".repeat(40_000);
         let slides = [(&question, Ok((vec![(long, 1.0)], false, false, String::new())))];
