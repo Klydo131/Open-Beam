@@ -159,7 +159,10 @@ Against attacks that need no account:
   data feed and PostgreSQL, succeeded or not), sign-out, refused API
   token, refused administrator page, refused form token, form posted from
   another site, account change, API token change and model change is
-  written as one JSON line with the time in UTC, the account and, where
+  written as one JSON line, and so is every read of a dataset through the
+  REST API, the OData feed and each MCP tool call (`data_read`: the path
+  or tool, the dataset, how the reader signed in and, for MCP, the rows
+  counted). Each line has the time in UTC, the account and, where
   known, the visitor's address (after OWASP ASVS 5.0 chapter V16). No
   password, token or cookie is written, and a name typed at sign-in is
   written only when it names an account. Open Beam does not keep or rotate

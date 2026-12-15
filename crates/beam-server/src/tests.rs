@@ -6130,3 +6130,58 @@ async fn excel_can_sign_in_to_the_feed_with_a_token_as_the_password() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn every_read_through_the_api_feed_or_mcp_is_in_the_audit_record() {
+    let site = site(false, 100);
+    let reader = site.state.accounts.create("readlog", CYD_PASSWORD, Role::User).unwrap();
+    let (_, token) = site.state.accounts.create_token(reader.id, "t").unwrap();
+    assert_eq!(
+        bearer(&site, "/api/v1/datasets/sales/rows", &token).await.status,
+        StatusCode::OK
+    );
+    let summed = mcp_call(
+        &site,
+        &token,
+        "summarize_dataset",
+        json!({ "name": "sales", "group": "region" }),
+    )
+    .await;
+    assert_eq!(summed["rows_counted"], json!(4.0));
+    let as_reader = Call {
+        basic: Some(("readlog", token.as_str())),
+        ..Call::default()
+    };
+    assert_eq!(
+        call(&site, "GET", "/odata/sales", as_reader).await.status,
+        StatusCode::OK
+    );
+
+    let lines: Vec<Value> = crate::audit::written()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|l: &Value| l["audit"] == "data_read" && l["account"] == "readlog")
+        .collect();
+    let rest = lines.iter().find(|l| l["path"] == "/api/v1/datasets/sales/rows");
+    assert_eq!(
+        rest.map(|l| (&l["auth"], &l["status"])),
+        Some((&json!("bearer"), &json!(200))),
+        "{lines:?}"
+    );
+    let tool = lines.iter().find(|l| l["tool"] == "summarize_dataset");
+    assert_eq!(
+        tool.map(|l| (&l["dataset"], &l["rows"])),
+        Some((&json!("sales"), &json!(4.0))),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["path"] == "/odata/sales" && l["auth"] == "basic"),
+        "{lines:?}"
+    );
+    let text = format!("{lines:?}");
+    assert!(!text.contains(&token), "no token in the record");
+}

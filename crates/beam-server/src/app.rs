@@ -188,6 +188,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/watches", get(api::watches_route))
         .route("/mcp", get(mcp::get).post(mcp::post))
         .route("/metrics", get(system::metrics_route))
+        .layer(middleware::from_fn(api::record_reads))
         .layer(middleware::from_fn_with_state(state.clone(), auth::feed_guard));
 
     let pages = Router::new()

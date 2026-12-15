@@ -114,6 +114,41 @@ fn describe(state: &AppState, entry: &Entry) -> Value {
     })
 }
 
+/// Writes one audit line for each read of a dataset through the API or the
+/// OData feed: who, how they signed in, which address and the outcome, so
+/// an administrator can see what an assistant or a workbook took. The
+/// MCP tools write their own line, naming the tool.
+pub async fn record_reads(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let path = request.uri().path().to_string();
+    let reads_data =
+        path.starts_with("/api/v1/datasets/") || (path.starts_with("/odata/") && !path.starts_with("/odata/$"));
+    if !reads_data {
+        return next.run(request).await;
+    }
+    let who = request.extensions().get::<Viewer>().map(|v| v.0.clone());
+    let auth = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_whitespace().next())
+        .unwrap_or("session")
+        .to_ascii_lowercase();
+    let response = next.run(request).await;
+    let outcome = if response.status().is_success() {
+        "success"
+    } else {
+        "failure"
+    };
+    crate::audit::record(
+        "data_read",
+        outcome,
+        who.as_ref(),
+        None,
+        json!({ "path": path, "auth": auth, "status": response.status().as_u16() }),
+    );
+    response
+}
+
 /// A verified question's answer, worked out from the current data, with who
 /// verified it and how it is computed.
 pub async fn answer_question(state: &Arc<AppState>, account: &Account, name: &str, id: i64) -> Result<Value, ApiError> {

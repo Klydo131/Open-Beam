@@ -275,6 +275,20 @@ async fn call_tool(state: &Arc<AppState>, viewer: &Viewer, params: &Value) -> Re
         Some(other) => return Err(format!("Unknown tool '{other}'.")),
         None => return Err("Missing tool name.".into()),
     };
+    let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let rows = outcome.as_ref().ok().and_then(|body| {
+        body["rows_counted"]
+            .as_f64()
+            .or_else(|| body["rows"].as_array().map(|r| r.len() as f64))
+            .or_else(|| body["answer"]["rows_counted"].as_f64())
+    });
+    crate::audit::record(
+        "data_read",
+        if outcome.is_ok() { "success" } else { "failure" },
+        Some(account),
+        None,
+        json!({ "via": "mcp", "tool": tool, "dataset": name(), "rows": rows }),
+    );
     Ok(tool_result(outcome))
 }
 
