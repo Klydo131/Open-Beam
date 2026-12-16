@@ -27,6 +27,8 @@ use std::sync::Arc;
 /// archives; this refuses ones that declare an implausible unpacked size.
 const MAX_UNPACKED_XLSX: u64 = 256 * 1024 * 1024;
 const MAX_XLSX_ENTRIES: usize = 10_000;
+/// Longest tag or run of text accepted inside a workbook part.
+const MAX_XML_RUN: usize = 4 * 1024 * 1024;
 
 type App = State<Arc<AppState>>;
 
@@ -120,18 +122,50 @@ fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str>
     use calamine::{Reader, Xlsx};
     let unreadable = "That workbook could not be read. Check it opens in Excel.";
     let too_large = "That workbook is too large to add.";
+    // One workbook at a time: a conversion can briefly need several times
+    // the file's unpacked size in memory, and uploads at once would add up.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| unreadable)?;
         if archive.len() > MAX_XLSX_ENTRIES {
             return Err(too_large);
         }
+        // The XML reader holds one tag or one run of text in memory at a
+        // time, and briefly needs several times its size. A cell holds at
+        // most 32,767 characters, so a far longer run is refused before the
+        // workbook is opened. Each part is unpacked once to check; the zip
+        // reader stops at the size the part declares.
         let mut unpacked: u64 = 0;
+        let mut shared_strings: u64 = 0;
+        let mut chunk = vec![0u8; 64 * 1024];
         for index in 0..archive.len() {
-            let entry = archive.by_index_raw(index).map_err(|_| unreadable)?;
+            let mut entry = archive.by_index(index).map_err(|_| unreadable)?;
             unpacked = unpacked.saturating_add(entry.size());
-        }
-        if unpacked > MAX_UNPACKED_XLSX {
-            return Err(too_large);
+            // Always found under this name; it is read whole, and can hold
+            // no more text than the CSV it becomes.
+            if entry
+                .name()
+                .is_ok_and(|n| n.to_ascii_lowercase().ends_with("sharedstrings.xml"))
+            {
+                shared_strings = shared_strings.saturating_add(entry.size());
+            }
+            if unpacked > MAX_UNPACKED_XLSX || shared_strings > (max_bytes as u64).saturating_mul(2) {
+                return Err(too_large);
+            }
+            let mut run: usize = 0;
+            loop {
+                let n = std::io::Read::read(&mut entry, &mut chunk).map_err(|_| unreadable)?;
+                if n == 0 {
+                    break;
+                }
+                for &byte in &chunk[..n] {
+                    run = if byte == b'<' || byte == b'>' { 0 } else { run + 1 };
+                    if run > MAX_XML_RUN {
+                        return Err(too_large);
+                    }
+                }
+            }
         }
     }
     let mut workbook: Xlsx<_> = calamine::open_workbook_from_rs(Cursor::new(bytes)).map_err(|_| unreadable)?;
@@ -741,6 +775,64 @@ mod tests {
         let csv = String::from_utf8(excel_to_csv_for_test(&bytes).unwrap()).unwrap();
         assert_eq!(csv, "region,units,sold on\n\"North, East\",12,2025-03-01\nSouth,4.5,\n");
         assert!(excel_to_csv_for_test(b"PK\x03\x04 not really a zip").is_err());
+    }
+
+    /// `base` with each part's text passed through `change`, as a crafted
+    /// file could have it.
+    fn rewritten(base: &[u8], change: impl Fn(&str, String) -> String) -> Vec<u8> {
+        let mut archive = zip::ZipArchive::new(Cursor::new(base)).unwrap();
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+            out.start_file(name.as_str(), zip::write::SimpleFileOptions::default())
+                .unwrap();
+            out.write_all(change(&name, text).as_bytes()).unwrap();
+        }
+        out.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn text_read_whole_is_held_to_the_upload_limit_before_it_is_read() {
+        // 6 MB of shared text that no cell uses: the CSV would be tiny, but
+        // the shared part is read into memory whole, so the budget refuses it.
+        let base = workbook(&[(0, 0, "note"), (1, 0, "x")]);
+        let unused = format!("<si><t>{}</t></si>", "y".repeat(30_000)).repeat(200);
+        let crafted = rewritten(&base, |name, text| {
+            if name.ends_with("sharedStrings.xml") {
+                text.replace("</sst>", &format!("{unused}</sst>"))
+            } else {
+                text
+            }
+        });
+        assert_eq!(
+            excel_to_csv(&crafted, 1024 * 1024),
+            Err("That workbook is too large to add.")
+        );
+        assert!(
+            excel_to_csv(&crafted, 8 * 1024 * 1024).is_ok(),
+            "the same file fits a larger limit"
+        );
+    }
+
+    #[test]
+    fn one_huge_run_of_text_is_refused_wherever_it_sits() {
+        // A 5 MB run between two tags inside a worksheet.
+        let base = workbook(&[(0, 0, "note"), (1, 0, "x")]);
+        let crafted = rewritten(&base, |name, text| {
+            if name.ends_with("sheet1.xml") {
+                text.replace("<sheetData>", &format!("<sheetData><!--{}-->", "a".repeat(5 << 20)))
+            } else {
+                text
+            }
+        });
+        assert_eq!(
+            excel_to_csv_for_test(&crafted),
+            Err("That workbook is too large to add.")
+        );
+        assert!(excel_to_csv_for_test(&base).is_ok());
     }
 
     fn excel_to_csv_for_test(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
