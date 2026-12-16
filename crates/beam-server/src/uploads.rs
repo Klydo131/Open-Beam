@@ -114,9 +114,9 @@ fn cell_text(cell: &calamine::DataRef<'_>) -> Option<String> {
 
 /// Converts the first sheet of a workbook to CSV for the engine to read.
 ///
-/// Cells are read one at a time and only filled ones are kept, so the size
-/// of the result is known, and bounded, before it is built. The result may
-/// be at most `max_bytes`, the same limit a CSV upload has.
+/// Cells are read one at a time, and the sheet's extent is known, and
+/// bounded, before anything is built; at most one row is held at a time.
+/// The result may be at most `max_bytes`, the same limit a CSV upload has.
 fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str> {
     use calamine::{Reader, Xlsx};
     let unreadable = "That workbook could not be read. Check it opens in Excel.";
@@ -173,52 +173,65 @@ fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str>
         .first()
         .cloned()
         .ok_or("That workbook has no sheets.")?;
+    let filled = |cell: &calamine::DataRef<'_>| !matches!(cell, calamine::DataRef::Empty | calamine::DataRef::Error(_));
+    // The sheet is read twice so no more than one row is ever held: once for
+    // where its values are, once to write them out.
+    let (mut count, mut previous_row) = (0u64, 0u32);
+    let (mut top, mut left, mut bottom, mut right) = (u32::MAX, u32::MAX, 0u32, 0u32);
     let mut reader = workbook.worksheet_cells_reader(&first).map_err(|_| unreadable)?;
-    let mut cells: Vec<(u32, u32, String)> = Vec::new();
     while let Some(cell) = reader.next_cell().map_err(|_| unreadable)? {
-        if let Some(text) = cell_text(cell.get_value()) {
-            if cells.len() >= MAX_FILLED_CELLS {
-                return Err(too_large);
-            }
-            let (row, col) = cell.get_position();
-            cells.push((row, col, text));
+        if !filled(cell.get_value()) {
+            continue;
         }
+        count += 1;
+        if count > MAX_FILLED_CELLS as u64 {
+            return Err(too_large);
+        }
+        let (row, col) = cell.get_position();
+        if row < previous_row {
+            return Err("That sheet stores its rows out of order. Open it in a spreadsheet program, save it again and try once more.");
+        }
+        previous_row = row;
+        (top, left) = (top.min(row), left.min(col));
+        (bottom, right) = (bottom.max(row), right.max(col));
     }
     drop(reader);
-    if cells.is_empty() {
+    if count == 0 {
         return Err("The first sheet of that workbook is empty.");
     }
-    let (top, left) = (
-        cells.iter().map(|c| c.0).min().unwrap_or(0),
-        cells.iter().map(|c| c.1).min().unwrap_or(0),
-    );
-    let (bottom, right) = (
-        cells.iter().map(|c| c.0).max().unwrap_or(0),
-        cells.iter().map(|c| c.1).max().unwrap_or(0),
-    );
     let width = u64::from(right - left) + 1;
     let height = u64::from(bottom - top) + 1;
     if width > beam_engine::MAX_UPLOAD_COLUMNS as u64 {
         return Err("That sheet has more columns than Open Beam accepts (1,000).");
     }
-    let filled = cells.len() as u64;
     let grid = width.saturating_mul(height);
-    if grid > MAX_SHEET_CELLS || grid > filled.saturating_mul(EMPTY_PER_FILLED).saturating_add(SMALL_GRID_CELLS) {
+    if grid > MAX_SHEET_CELLS || grid > count.saturating_mul(EMPTY_PER_FILLED).saturating_add(SMALL_GRID_CELLS) {
         return Err(too_large);
     }
-    cells.sort_unstable_by_key(|c| (c.0, c.1));
     let mut out = Vec::new();
-    let mut next = cells.into_iter().peekable();
-    for row in top..=bottom {
-        let mut fields = vec![String::new(); width as usize];
-        while let Some((_, col, text)) = next.next_if(|c| c.0 == row) {
-            fields[(col - left) as usize] = text;
-        }
+    let mut fields = vec![String::new(); width as usize];
+    let mut row = top;
+    let write_row = |fields: &mut Vec<String>, out: &mut Vec<u8>| -> Result<(), &'static str> {
         writeln!(out, "{}", fields.join(",")).map_err(|_| unreadable)?;
+        fields.iter_mut().for_each(String::clear);
         if out.len() > max_bytes {
             return Err(too_large);
         }
+        Ok(())
+    };
+    let mut reader = workbook.worksheet_cells_reader(&first).map_err(|_| unreadable)?;
+    while let Some(cell) = reader.next_cell().map_err(|_| unreadable)? {
+        let Some(text) = cell_text(cell.get_value()) else {
+            continue;
+        };
+        let (at, col) = cell.get_position();
+        while row < at {
+            write_row(&mut fields, &mut out)?;
+            row += 1;
+        }
+        fields[(col - left) as usize] = text;
     }
+    write_row(&mut fields, &mut out)?;
     Ok(out)
 }
 
@@ -838,6 +851,26 @@ mod tests {
             Err("That workbook is too large to add.")
         );
         assert!(excel_to_csv_for_test(&base).is_ok());
+    }
+
+    #[test]
+    fn rows_stored_out_of_order_are_refused_not_misread() {
+        // Rows are written as they are read, so one stored before an earlier
+        // row is refused rather than placed wrongly or held in memory.
+        let base = workbook(&[(0, 0, "first"), (1, 0, "second")]);
+        assert_eq!(excel_to_csv_for_test(&base).unwrap(), b"first\nsecond\n");
+        let crafted = rewritten(&base, |name, text| {
+            if !name.ends_with("sheet1.xml") {
+                return text;
+            }
+            let (one, two, end) = (
+                text.find("<row r=\"1\"").unwrap(),
+                text.find("<row r=\"2\"").unwrap(),
+                text.find("</sheetData>").unwrap(),
+            );
+            format!("{}{}{}{}", &text[..one], &text[two..end], &text[one..two], &text[end..])
+        });
+        assert!(excel_to_csv_for_test(&crafted).unwrap_err().contains("out of order"));
     }
 
     fn excel_to_csv_for_test(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
