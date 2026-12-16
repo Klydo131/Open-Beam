@@ -25,7 +25,6 @@ use std::sync::Arc;
 
 /// Largest unpacked size accepted for an Excel workbook. Workbooks are zip
 /// archives; this refuses ones that declare an implausible unpacked size.
-const MAX_UNPACKED_XLSX: u64 = 256 * 1024 * 1024;
 const MAX_XLSX_ENTRIES: usize = 10_000;
 /// Longest tag or run of text accepted inside a workbook part.
 const MAX_XML_RUN: usize = 4 * 1024 * 1024;
@@ -150,7 +149,7 @@ fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str>
             {
                 shared_strings = shared_strings.saturating_add(entry.size());
             }
-            if unpacked > MAX_UNPACKED_XLSX || shared_strings > (max_bytes as u64).saturating_mul(2) {
+            if unpacked > beam_engine::MAX_UNPACKED_UPLOAD || shared_strings > (max_bytes as u64).saturating_mul(2) {
                 return Err(too_large);
             }
             let mut run: usize = 0;
@@ -418,6 +417,12 @@ fn store_draft(
                 beam_engine::EngineError::Busy => "Open Beam is busy with other work. Try again in a moment.",
                 beam_engine::EngineError::TimedOut => {
                     "Checking that file took longer than the time limit. Try a smaller file, or ask an administrator to raise query_timeout_seconds."
+                }
+                beam_engine::EngineError::UnpacksTooLarge => {
+                    "That file unpacks to more than 256 MB, which Open Beam does not accept. Split it into smaller files."
+                }
+                beam_engine::EngineError::Nested => {
+                    "That file has a column of lists or groups of values, which Open Beam does not accept. Flatten it into plain columns and try again."
                 }
                 beam_engine::EngineError::TooWide => {
                     "That file has more than 1,000 columns, which Open Beam does not accept."

@@ -76,6 +76,12 @@ Against attacks that need no account:
   written values; and refuses a column built from a long chain of other
   columns' names, which the engine expands in full without being
   interruptible.
+- **Compressed uploads may stand for at most 256 MB.** An Excel file is
+  measured as it is unpacked. A Parquet file is measured before it is
+  read: its compressed pages from its own record, then what they stand
+  for, the bytes of its text plus eight for every other value, since a
+  value stored once can repeat on every row. Parquet columns of lists or
+  groups of values cannot be measured that way and are refused.
 - **File uploads may take up to 10 minutes to arrive;** every other
   request's body must arrive within 30 seconds.
 

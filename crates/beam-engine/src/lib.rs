@@ -42,6 +42,9 @@ const POSITION: &str = "__beam_position";
 /// Name of the row-number key added to datasets that declare no key column.
 pub const ROW_KEY: &str = "_row";
 
+/// Most a compressed upload (Excel or Parquet) may unpack to.
+pub const MAX_UNPACKED_UPLOAD: u64 = 256 * 1024 * 1024;
+
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("dataset '{0}': name must match [A-Za-z_][A-Za-z0-9_]* and be unique")]
@@ -61,6 +64,10 @@ pub enum EngineError {
     #[error("the file has more than {MAX_UPLOAD_COLUMNS} columns")]
     TooWide,
     /// The file has a column whose name Open Beam uses for its own bookkeeping.
+    #[error("the file unpacks to more than {} MB", MAX_UNPACKED_UPLOAD / (1024 * 1024))]
+    UnpacksTooLarge,
+    #[error("the file has a column of lists or groups of values")]
+    Nested,
     #[error("the file has a column named {POSITION}, which is reserved")]
     ReservedColumn,
     #[error("the query took longer than the time limit")]
@@ -458,6 +465,52 @@ impl Engine {
     /// values not written year first kept as text: the reader picks one
     /// day/month order for the whole file, from whichever column happens to
     /// settle it, and would apply it silently to columns that cannot tell.
+    /// A Parquet file is compressed and may store a repeated value once, so
+    /// a few kilobytes can stand for gigabytes, unpacked again by every
+    /// read. Its compressed pages are measured from its own record of them,
+    /// then what they stand for: the bytes of its text plus eight for every
+    /// other value, which only reads lengths. Lists and groups of values
+    /// cannot be measured that way and are refused.
+    fn unpacked_size_checked(conn: &Connection, path: &Path) -> Result<(), EngineError> {
+        let file = quote_literal(&path.to_string_lossy());
+        let unpacked: i64 = conn.query_row(
+            &format!("SELECT coalesce(sum(total_uncompressed_size), 0) FROM parquet_metadata({file})"),
+            [],
+            |row| row.get(0),
+        )?;
+        if unpacked as u64 > MAX_UNPACKED_UPLOAD {
+            return Err(EngineError::UnpacksTooLarge);
+        }
+        let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM read_parquet({file})"))?;
+        let columns = describe
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut parts = vec!["0".to_string()];
+        for (name, kind) in &columns {
+            let column = quote_ident(name);
+            match kind.as_str() {
+                "VARCHAR" => parts.push(format!("coalesce(sum(strlen({column})), 0)")),
+                "BLOB" => parts.push(format!("coalesce(sum(octet_length({column})), 0)")),
+                nested if nested.ends_with(']') || (nested.contains('(') && !nested.starts_with("DECIMAL")) => {
+                    return Err(EngineError::Nested)
+                }
+                _ => parts.push("count(*) * 8".to_string()),
+            }
+        }
+        let logical: i128 = conn.query_row(
+            &format!(
+                "SELECT CAST({} AS HUGEINT) FROM read_parquet({file})",
+                parts.join(" + ")
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        if logical > i128::from(MAX_UNPACKED_UPLOAD) {
+            return Err(EngineError::UnpacksTooLarge);
+        }
+        Ok(())
+    }
+
     fn strict_dates(conn: &Connection, path: &Path, base: &str, format: Format) -> Result<String, EngineError> {
         if format != Format::Csv {
             return Ok(base.to_string());
@@ -546,6 +599,9 @@ impl Engine {
         // like every other query, so reloading a review page cannot hold
         // the engine for longer than one query may.
         let dataset = self.within_time_limit(&conn, "upload preview", || {
+            if matches!(format, Format::Parquet) {
+                Self::unpacked_size_checked(&conn, &file_path)?;
+            }
             // As a new upload will be read: dates whose order is not known
             // stay text, to be read once the owner says which.
             let base = Self::strict_dates(&conn, &file_path, &base, format)?;
@@ -2083,6 +2139,37 @@ mod tests {
             engine.query("SELECT label FROM items WHERE _row = 5", &[], 1).unwrap()[0][0],
             json!("item 4")
         );
+        // A few kilobytes that stand for more than the limit are refused:
+        // a value stored once and repeated, a number repeated many times, and
+        // lists, which cannot be measured.
+        for (file, sql, nested) in [
+            (
+                "repeated.parquet",
+                "SELECT repeat('a', 1000000) AS s FROM range(300)",
+                false,
+            ),
+            ("rows.parquet", "SELECT 0 AS n FROM range(40000000)", false),
+            ("list.parquet", "SELECT [1, 2] AS l", true),
+        ] {
+            let path = uploads.join(file);
+            writer
+                .execute_batch(&format!(
+                    "COPY ({sql}) TO {} (FORMAT parquet, COMPRESSION zstd)",
+                    quote_literal(path.to_str().unwrap())
+                ))
+                .unwrap();
+            assert!(fs::metadata(&path).unwrap().len() < 1_000_000, "{file}");
+            let refused = engine.preview(file, Format::Parquet, 2);
+            assert!(
+                match refused {
+                    Err(EngineError::Nested) => nested,
+                    Err(EngineError::UnpacksTooLarge) => !nested,
+                    _ => false,
+                },
+                "{file}: {:?}",
+                refused.as_ref().err()
+            );
+        }
     }
 
     #[test]
