@@ -265,7 +265,7 @@ impl Parser<'_> {
                 _ => format!("coalesce(CAST({} AS VARCHAR), '')", p.sql),
             };
             left = Part {
-                sql: format!("({} || {})", text(&left), text(&right)),
+                sql: format!("left(({} || {}), {})", text(&left), text(&right), crate::MAX_TEXT),
                 kind: Kind::Text,
             };
         }
@@ -621,7 +621,7 @@ mod tests {
     fn text_is_quoted_and_nothing_else_reaches_the_engine() {
         let (sql, _) = compile(r#""it's"" a ""test"";DROP TABLE x" & region"#, &set()).unwrap();
         assert!(
-            sql.starts_with("(coalesce(CAST('it''s\" a \"test\";DROP TABLE x' AS VARCHAR)"),
+            sql.starts_with("left((coalesce(CAST('it''s\" a \"test\";DROP TABLE x' AS VARCHAR)"),
             "{sql}"
         );
         for bad in [

@@ -363,8 +363,6 @@ const ALLOWED_FUNCTIONS: &[&str] = &[
     "variance",
     "var_samp",
     "var_pop",
-    "string_agg",
-    "listagg",
     "bool_and",
     "bool_or",
     "approx_count_distinct",
@@ -425,16 +423,12 @@ const ALLOWED_FUNCTIONS: &[&str] = &[
     "rpad",
     "split_part",
     "reverse",
-    "repeat",
     "regexp_matches",
-    "regexp_replace",
     "regexp_extract",
     "regexp_full_match",
     "ascii",
     "chr",
     "translate",
-    "format",
-    "printf",
     "md5",
     // Numbers and comparisons.
     "nullif",
@@ -546,7 +540,9 @@ const ALLOWED_EXPRESSIONS: &[&str] = &[
 ];
 
 /// Query shapes a statement may contain.
-const ALLOWED_NODES: &[&str] = &["SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE"];
+/// A recursive query is a loop with no bound but the time limit, so it is
+/// not among them.
+const ALLOWED_NODES: &[&str] = &["SELECT_NODE", "SET_OPERATION_NODE"];
 
 /// Every kind of table reference the parser produces. Only some are allowed,
 /// but all are recognised so none can pass unexamined.
@@ -564,6 +560,114 @@ const TABLE_REFS: &[&str] = &[
     "BOUND_TABLE_REF",
     "CTE",
 ];
+
+const MAX_TEXT: i64 = beam_odata::MAX_TEXT as i64;
+
+/// Functions whose result is as long as all their inputs together. A query
+/// can feed a result back in through a column name, so each is cut to
+/// [`beam_odata::MAX_TEXT`]; see [`Checker::capped`].
+const JOINING: &[&str] = &["||", "concat", "concat_ws"];
+
+/// The engine has no limit on the size of one value short of 4 GB, and
+/// reaching that limit inside `||` stops the engine for every user. A
+/// function that could build a value much larger than its inputs is either
+/// refused, cut to `MAX_TEXT` ([`JOINING`]), or allowed here only in a form
+/// that cannot grow.
+fn growth_checked(name: &str, map: &serde_json::Map<String, Value>) -> Result<(), PgError> {
+    let arguments = || map.get("arguments").and_then(Value::as_array).into_iter().flatten();
+    let literal = |i: usize| {
+        let literal = &arguments().nth(i)?["expression"]["literal"];
+        Some((literal["kind"].as_str()?, literal["text"].as_str()?))
+    };
+    match name {
+        "lpad" | "rpad" => match literal(1) {
+            Some(("INTEGER", text)) if text.parse::<i64>().is_ok_and(|n| n <= MAX_TEXT) => Ok(()),
+            _ => Err(refused(format!(
+                "{name}() with a length that is not a number up to {MAX_TEXT}"
+            ))),
+        },
+        "replace" => match (literal(1), literal(2)) {
+            (Some(("STRING", from)), Some(("STRING", to))) if to.len() <= from.len() => Ok(()),
+            _ => Err(refused(
+                "replace() with anything but fixed text no longer than the text it replaces",
+            )),
+        },
+        // Written lists only: a list of columns could hold itself, doubling each time.
+        "list_value" => {
+            let written = |a: &Value| {
+                let e = &a["expression"];
+                e["class"] == "CONSTANT" || (e["class"] == "FUNCTION" && e["function_name"] == "list_value")
+            };
+            if arguments().all(written) {
+                Ok(())
+            } else {
+                Err(refused("a list of anything but written values"))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Most parts one `SELECT` may have once every column name that refers to
+/// another of its columns is replaced by what it names. The engine makes
+/// that replacement in full and cannot be interrupted while it does, so a
+/// chain of names each used twice is exponential work from a short query.
+const MAX_EXPANDED: u64 = 10_000;
+
+/// The size of `select_list[item]` with every name of another column in the
+/// list replaced by that column. A name that is really a table column counts
+/// as the expansion too; that only overstates, and only real chains get near
+/// the limit.
+fn expanded_size(items: &[Value], aliases: &[String], item: usize, sizes: &mut [Option<u64>]) -> u64 {
+    if let Some(size) = sizes[item] {
+        return size;
+    }
+    sizes[item] = Some(1); // A column that names itself is not a chain.
+    fn count(value: &Value, items: &[Value], aliases: &[String], item: usize, sizes: &mut [Option<u64>]) -> u64 {
+        match value {
+            Value::Array(values) => values
+                .iter()
+                .fold(0, |n, v| n.saturating_add(count(v, items, aliases, item, sizes))),
+            Value::Object(map) => {
+                let mut n = u64::from(map.contains_key("class"));
+                if let Some([name]) = map.get("column_names").and_then(Value::as_array).map(Vec::as_slice) {
+                    let name = name.as_str().unwrap_or_default().to_ascii_lowercase();
+                    if let Some(other) = aliases.iter().position(|a| *a == name).filter(|&o| o != item) {
+                        n = n.saturating_add(expanded_size(items, aliases, other, sizes));
+                    }
+                }
+                map.values()
+                    .fold(n, |n, v| n.saturating_add(count(v, items, aliases, item, sizes)))
+            }
+            _ => 0,
+        }
+    }
+    let size = count(&items[item], items, aliases, item, sizes);
+    sizes[item] = Some(size);
+    size
+}
+
+fn expansion_checked(select: &serde_json::Map<String, Value>) -> Result<(), PgError> {
+    let items = select
+        .get("select_list")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let aliases: Vec<String> = items
+        .iter()
+        .map(|i| i["alias"].as_str().unwrap_or_default().to_ascii_lowercase())
+        .collect();
+    let mut sizes = vec![None; items.len()];
+    for item in 0..items.len() {
+        if expanded_size(items, &aliases, item, &mut sizes) > MAX_EXPANDED {
+            return Err(PgError::new(
+                "54001",
+                "this query builds a column from too long a chain of other columns' names; work out each step in its own subquery",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Functions answered as PostgreSQL would, without asking the engine.
 fn substitute(name: &str) -> Option<String> {
@@ -728,6 +832,9 @@ impl Checker<'_> {
                         return Ok(());
                     }
                 } else if let Some(kind) = map.get("type").and_then(Value::as_str).map(str::to_string) {
+                    if kind == "SELECT_NODE" {
+                        expansion_checked(map)?;
+                    }
                     if TABLE_REFS.contains(&kind.as_str()) {
                         if let Some(replacement) = self.table(&kind, map)? {
                             *value = replacement;
@@ -743,10 +850,38 @@ impl Checker<'_> {
                         )));
                     }
                 }
-                map.values_mut().try_for_each(|v| self.walk(v))
+                map.values_mut().try_for_each(|v| self.walk(v))?;
+                let joining = map.get("class").is_some_and(|c| c == "FUNCTION")
+                    && map
+                        .get("function_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| JOINING.contains(&n.to_ascii_lowercase().as_str()));
+                if joining {
+                    *value = self.capped(value.take())?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
+    }
+
+    /// `left(<call>, MAX_TEXT)`, keeping the column name the call had, or
+    /// naming it as PostgreSQL would.
+    fn capped(&self, mut call: Value) -> Result<Value, PgError> {
+        let tree = self
+            .state
+            .engine
+            .parse_select(&format!("SELECT left(NULL, {MAX_TEXT})"))
+            .map_err(engine_error)?;
+        let mut cut = tree["statements"][0]["node"]["select_list"][0].clone();
+        let alias = std::mem::replace(&mut call["alias"], Value::from(""));
+        cut["alias"] = match (alias.as_str(), call["function_name"].as_str()) {
+            (Some(""), Some("||")) => "?column?".into(),
+            (Some(""), Some(name)) => name.to_ascii_lowercase().into(),
+            _ => alias,
+        };
+        cut["arguments"][0]["expression"] = call;
+        Ok(cut)
     }
 
     /// Checks one expression; returns a replacement for substituted functions.
@@ -785,6 +920,7 @@ impl Checker<'_> {
                 if !ALLOWED_FUNCTIONS.contains(&name.as_str()) {
                     return Err(refused(format!("the function {name}()")));
                 }
+                growth_checked(&name, map)?;
             }
             "COLUMN_REF" => {
                 let names = map.get("column_names").and_then(Value::as_array);

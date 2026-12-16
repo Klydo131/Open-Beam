@@ -65,6 +65,17 @@ Against attacks that need no account:
 - **PostgreSQL clients that read slowly** hold one of two places kept for
   streamed results, apart from the places every other query uses, so they
   can delay each other but not the website or the data feed.
+- **Joined text is cut to 10,000 characters.** A formula's `&`, and `||`,
+  `concat` and `concat_ws` over PostgreSQL, stop there, however often a
+  query feeds a result back in. The engine allows one value up to 4 GB, and
+  reaching that inside a join stops the engine for every user until a
+  restart. For the same reason PostgreSQL refuses `repeat`, `format`,
+  `printf`, `regexp_replace`, `string_agg`, `listagg` and recursive
+  queries; takes `lpad`/`rpad` only with a written length up to 10,000 and
+  `replace` only with written text that cannot grow; takes lists only of
+  written values; and refuses a column built from a long chain of other
+  columns' names, which the engine expands in full without being
+  interruptible.
 - **File uploads may take up to 10 minutes to arrive;** every other
   request's body must arrive within 30 seconds.
 

@@ -2774,8 +2774,7 @@ async fn postgres_clients_cannot_reach_files_settings_or_other_tables() {
         format!("SELECT * FROM read_csv('{upload_file}')"),
         format!("SELECT * FROM '{upload_file}'"),
         "SELECT * FROM duckdb_tables()".to_string(),
-        // `repeat` is an allowed function, but not as a table source.
-        "SELECT * FROM repeat(1, 3)".to_string(),
+        "SELECT * FROM range(3)".to_string(),
         // Lambdas are refused wherever they appear.
         "SELECT COLUMNS(c -> c LIKE 'o%') FROM sales".to_string(),
         "SELECT * FROM duckdb_views".to_string(),
@@ -2791,6 +2790,29 @@ async fn postgres_clients_cannot_reach_files_settings_or_other_tables() {
         "SELECT list_transform([1], x -> x + 1)".to_string(),
         "SELECT 1; SELECT 2".to_string(),
         "SELECT $name".to_string(),
+        // Text that could grow far past what the query asked for.
+        "SELECT repeat('a', 1000000000)".to_string(),
+        "SELECT string_agg(region, ',') FROM sales".to_string(),
+        "SELECT listagg(region) FROM sales".to_string(),
+        "SELECT regexp_replace(region, '', 'aaaa', 'g') FROM sales".to_string(),
+        "SELECT format('{:>1000000000}', 1)".to_string(),
+        "SELECT printf('%1000000000d', 1)".to_string(),
+        "SELECT lpad('a', 2000000000, 'b')".to_string(),
+        "SELECT rpad('a', 10001, 'b')".to_string(),
+        "SELECT lpad(region, length(region) * 1000000, 'b') FROM sales".to_string(),
+        "SELECT replace('a', 'a', 'aa')".to_string(),
+        "SELECT replace(region, region, region || region) FROM sales".to_string(),
+        "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t".to_string(),
+        "SELECT [1] AS a, [a, a] AS b".to_string(),
+        // Each name stands for the whole column before it, so the work doubles
+        // with every step, and the engine cannot be interrupted while it does it.
+        format!(
+            "SELECT 1 AS c0, {}",
+            (1..=14)
+                .map(|i| format!("c{} + c{} AS c{i}", i - 1, i - 1))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     ] {
         let error = cyd
             .simple_query(&sql)
@@ -2806,6 +2828,31 @@ async fn postgres_clients_cannot_reach_files_settings_or_other_tables() {
     assert!(!ignored
         .iter()
         .any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))));
+    // Padding and replacing that cannot grow still work.
+    assert_eq!(
+        pg_text(
+            &cyd,
+            "SELECT lpad('7', 3, '0'), rpad('ab', 4, '.'), replace('a-b', '-', '')"
+        )
+        .await,
+        vec![vec![Some("007".into()), Some("ab..".into()), Some("ab".into())]]
+    );
+    // Joined text is cut short however often a query feeds it back in, and
+    // keeps the column names PostgreSQL would give it.
+    let doubled = format!(
+        "WITH s0 AS (SELECT 'aaaaaaaa' AS s), {} SELECT length(s) FROM s12",
+        (1..=12)
+            .map(|i| format!("s{i} AS (SELECT s || s AS s FROM s{})", i - 1))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert_eq!(pg_text(&cyd, &doubled).await, vec![vec![Some("10000".into())]]);
+    let named = cyd
+        .query("SELECT 'a' || 'b', concat('a', 'b'), 'a' || 'b' AS ab", &[])
+        .await
+        .unwrap();
+    let names: Vec<&str> = named[0].columns().iter().map(|c| c.name()).collect();
+    assert_eq!(names, ["?column?", "concat", "ab"]);
     // The connection is still usable after every refusal.
     assert_eq!(
         pg_text(&cyd, "SELECT count(*) FROM sales").await,
@@ -5538,6 +5585,16 @@ async fn a_calculated_column_works_in_every_view_and_reaches_nothing_else() {
         .await
         .body;
     assert!(clash.contains("already a column with that name"));
+    // Joined text is cut short, however often one column joins another.
+    let joined = |name: &str, times: usize| vec![name; times].join("+%26+");
+    let long = format!(
+        "/datasets/sales?calc_name=a&calc={}&calc_name=b&calc={}&calc_name=c&calc=LEN({})",
+        joined("region", 40), // 80 characters
+        joined("a", 55),      // 4,400
+        joined("b", 3)        // 13,200 before the cut
+    );
+    let page = get(&site, &long, Some(&bob)).await.body;
+    assert!(page.contains(&format!(">{}.0<", beam_odata::MAX_TEXT)), "{page}");
     let many = "calc_name=a&calc=1&calc_name=b&calc=2&calc_name=c&calc=3&calc_name=d&calc=4";
     assert!(get(&site, &format!("/datasets/sales?{many}"), Some(&bob))
         .await
