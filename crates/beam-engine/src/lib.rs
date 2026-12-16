@@ -390,11 +390,7 @@ impl Engine {
         };
         // The slow part: the whole file is read to choose column types.
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
-        let base = if cleaning.strict_dates {
-            Self::strict_dates(&conn, &file_path, &base, format)?
-        } else {
-            base
-        };
+        let base = Self::upload_base(&conn, &file_path, base, format, cleaning.strict_dates)?;
         let created = positioned_source(&conn, &base, cleaning.clone())
             .and_then(|source| create_view(&conn, &spec, &source))
             .and_then(|dataset| {
@@ -465,10 +461,6 @@ impl Engine {
         Ok((path, source))
     }
 
-    /// `base` for a CSV, with every date column the reader chose from
-    /// values not written year first kept as text: the reader picks one
-    /// day/month order for the whole file, from whichever column happens to
-    /// settle it, and would apply it silently to columns that cannot tell.
     /// A Parquet file is compressed and may store a repeated value once, so
     /// a few kilobytes can stand for gigabytes, unpacked again by every
     /// read. Its compressed pages are measured from its own record of them,
@@ -515,23 +507,34 @@ impl Engine {
         Ok(())
     }
 
-    fn strict_dates(conn: &Connection, path: &Path, base: &str, format: Format) -> Result<String, EngineError> {
+    /// `base` for an uploaded file, as it will be read. A CSV's layout and
+    /// column types are worked out once and written into the reader, so no
+    /// later read works them out again. With `strict`, every date column
+    /// the reader chose from values not written year first is kept as text:
+    /// the reader picks one day/month order for the whole file, from
+    /// whichever column happens to settle it, and would apply it silently to
+    /// columns that cannot tell.
+    fn upload_base(
+        conn: &Connection,
+        path: &Path,
+        base: String,
+        format: Format,
+        strict: bool,
+    ) -> Result<String, EngineError> {
         if format != Format::Csv {
-            return Ok(base.to_string());
+            return Ok(base);
         }
-        let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
-        let dated: Vec<String> = describe
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
+        let layout = CsvLayout::sniff(conn, path)?;
+        let dated: Vec<&str> = layout
+            .columns
+            .iter()
             .filter(|(_, ty)| ty == "DATE" || ty.starts_with("TIMESTAMP"))
-            .map(|(name, _)| name)
+            .map(|(name, _)| name.as_str())
             .collect();
-        if dated.is_empty() {
-            return Ok(base.to_string());
+        if !strict || dated.is_empty() {
+            return Ok(layout.reader(&[]));
         }
-        let path_text = quote_literal(&path.to_string_lossy());
-        let raw = format!("read_csv({path_text}, sample_size = -1, all_varchar = true)");
+        let all: Vec<&str> = layout.columns.iter().map(|(name, _)| name.as_str()).collect();
         let checks: Vec<String> = dated
             .iter()
             .map(|c| {
@@ -539,33 +542,24 @@ impl Engine {
                 format!("count(*) FILTER (WHERE {c} IS NOT NULL AND NOT regexp_full_match(trim({c}), '\\d{{4}}-\\d{{1,2}}-\\d{{1,2}}([ T].*)?'))")
             })
             .collect();
-        let mut statement = conn.prepare(&format!("SELECT {} FROM {raw}", checks.join(", ")))?;
+        let mut statement = conn.prepare(&format!("SELECT {} FROM {}", checks.join(", "), layout.reader(&all)))?;
         let counts: Vec<i64> =
             statement.query_row([], |row| (0..dated.len()).map(|i| row.get::<_, i64>(i)).collect())?;
-        let text: Vec<String> = dated
-            .iter()
+        let text: Vec<&str> = dated
+            .into_iter()
             .zip(counts)
             .filter(|(_, n)| *n > 0)
-            .map(|(name, _)| format!("{}: 'VARCHAR'", quote_literal(name)))
+            .map(|(name, _)| name)
             .collect();
-        if text.is_empty() {
-            return Ok(base.to_string());
-        }
-        Ok(format!(
-            "read_csv({path_text}, sample_size = -1, types = {{{}}})",
-            text.join(", ")
-        ))
+        Ok(layout.reader(&text))
     }
 
-    /// Reads a file from the upload directory without making it a dataset:
-    /// its columns, its first `limit` rows as text, and the problems a person
-    /// should know about before saving it.
     /// Readings worth offering for the text columns of an uploaded file,
     /// worked out over every row. See [`read_as`].
     pub fn read_as_suggestions(&self, file: &str, format: Format) -> Result<Vec<Suggestion>, EngineError> {
         let (path, base) = self.upload_source("preview", file, format)?;
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
-        let base = Self::strict_dates(&conn, &path, &base, format)?;
+        let base = Self::upload_base(&conn, &path, base, format, true)?;
         let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
         let columns: Vec<(String, bool)> = describe
             .query_map([], |row| {
@@ -583,6 +577,9 @@ impl Engine {
         })
     }
 
+    /// Reads a file from the upload directory without making it a dataset:
+    /// its columns, its first `limit` rows as text, and the problems a person
+    /// should know about before saving it.
     pub fn preview(&self, file: &str, format: Format, limit: usize) -> Result<Preview, EngineError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (path, base) = self.upload_source("preview", file, format)?;
@@ -608,7 +605,7 @@ impl Engine {
             }
             // As a new upload will be read: dates whose order is not known
             // stay text, to be read once the owner says which.
-            let base = Self::strict_dates(&conn, &file_path, &base, format)?;
+            let base = Self::upload_base(&conn, &file_path, base, format, true)?;
             let source = positioned_source(&conn, &base, Cleaning::default())?;
             create_view(&conn, &spec, &source)
         })?;
@@ -1295,6 +1292,91 @@ fn is_fatal(message: &str) -> bool {
 /// "Repeated" means identical in every column to an earlier row with at least
 /// one value; the earliest copy is kept. Empty rows are only ever removed by
 /// `drop_empty_rows`, so the rows removed are exactly the ones counted.
+/// How a CSV file is written and what its columns hold, worked out once
+/// from every row. Reading the file with these written out does not work
+/// them out again, which would otherwise cost a full read on every query.
+///
+/// The engine also offers the finished reader as text, but writes the
+/// column names into it unescaped, so it is built here from the values.
+struct CsvLayout {
+    path: String,
+    options: Vec<(&'static str, String)>,
+    columns: Vec<(String, String)>,
+}
+
+impl CsvLayout {
+    fn sniff(conn: &Connection, path: &Path) -> Result<Self, EngineError> {
+        let path = quote_literal(&path.to_string_lossy());
+        let (delim, quote, escape, new_line, comment, skip, header, date, timestamp, columns) = conn.query_row(
+            &format!(
+                "SELECT Delimiter, Quote, Escape, NewLineDelimiter, Comment, SkipRows, HasHeader, \
+                 DateFormat, TimestampFormat, to_json(Columns)::VARCHAR FROM sniff_csv({path}, sample_size = -1)"
+            ),
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u64>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(9)?,
+                ))
+            },
+        )?;
+        let columns: Vec<serde_json::Map<String, Value>> =
+            serde_json::from_str(&columns).map_err(|e| EngineError::Syntax(e.to_string()))?;
+        let columns = columns
+            .iter()
+            .map(|c| {
+                let text = |key: &str| c.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+                (text("name"), text("type"))
+            })
+            .collect();
+        // The sniffer names an absent character "(empty)".
+        let character = |c: String| if c == "(empty)" { String::new() } else { c };
+        let mut options = vec![
+            ("delim", quote_literal(&delim)),
+            ("quote", quote_literal(&character(quote))),
+            ("escape", quote_literal(&character(escape))),
+            ("new_line", quote_literal(&new_line)),
+            ("comment", quote_literal(&character(comment))),
+            ("skip", skip.to_string()),
+            ("header", header.to_string()),
+        ];
+        options.extend(date.map(|f| ("dateformat", quote_literal(&f))));
+        options.extend(timestamp.map(|f| ("timestampformat", quote_literal(&f))));
+        Ok(CsvLayout { path, options, columns })
+    }
+
+    /// The reader, with the columns named in `as_text` read as text.
+    fn reader(&self, as_text: &[&str]) -> String {
+        let columns: Vec<String> = self
+            .columns
+            .iter()
+            .map(|(name, ty)| {
+                let ty = if as_text.contains(&name.as_str()) {
+                    "VARCHAR"
+                } else {
+                    ty
+                };
+                format!("{}: {}", quote_literal(name), quote_literal(ty))
+            })
+            .collect();
+        let options: Vec<String> = self.options.iter().map(|(k, v)| format!("{k} = {v}")).collect();
+        format!(
+            "read_csv({}, auto_detect = false, {}, columns = {{{}}})",
+            self.path,
+            options.join(", "),
+            columns.join(", ")
+        )
+    }
+}
+
 fn positioned_source(conn: &Connection, base: &str, cleaning: Cleaning) -> Result<String, EngineError> {
     let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
     let described: Vec<(String, String)> = describe
@@ -2192,6 +2274,35 @@ mod tests {
                 refused.as_ref().err()
             );
         }
+    }
+
+    #[test]
+    fn a_csv_is_read_with_its_layout_written_out_whatever_its_column_names() {
+        // The engine's own written-out reader leaves the quote in this name
+        // unescaped; built from the values, the name is only ever a name,
+        // tidied as every column name is.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("odd.csv"),
+            "name,\"it's'), x)} --\",when,amount\n\"Ann, B\",a,31/01/2024,1.5\nBob,b,05/06/2024,\n",
+        )
+        .unwrap();
+        let engine = Engine::open_with_uploads(&[], Some(dir.path())).unwrap();
+        let preview = engine.preview("odd.csv", Format::Csv, 5).unwrap();
+        let names: Vec<&str> = preview.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["name", "it_s____x_____", "when", "amount"]);
+        // Values, quoted commas and empties read as before; dates whose
+        // day/month order the file cannot settle stay text.
+        assert_eq!(preview.rows[0][0], json!("Ann, B"));
+        assert_eq!(preview.rows[0][2], json!("31/01/2024"));
+        assert_eq!(preview.rows[1][3], Value::Null);
+        engine.add_upload("odd", "odd.csv", Format::Csv).unwrap();
+        assert_eq!(
+            engine
+                .query("SELECT it_s____x_____ FROM odd WHERE amount = 1.5", &[], 1)
+                .unwrap()[0][0],
+            json!("a")
+        );
     }
 
     #[test]
