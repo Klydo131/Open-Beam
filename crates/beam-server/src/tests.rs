@@ -6074,6 +6074,21 @@ async fn a_verified_answer_says_when_the_data_has_changed_since() {
         deck.body
     );
 
+    // The same rows with different values is a change too.
+    let moved = accounts
+        .add_question(
+            "sales",
+            "Moved",
+            "group=region&agg=sum&measure=amount",
+            ada_id,
+            Some((4, "different")),
+        )
+        .unwrap();
+    let moved = bearer(&site, &format!("/api/v1/datasets/sales/questions/{moved}"), &token)
+        .await
+        .json();
+    assert_eq!(moved["check"]["state"], "data_changed", "{moved}");
+
     // Saved before answers were recorded: said plainly, not called fresh.
     let unknown = accounts
         .add_question("sales", "Older", "group=region", ada_id, None)

@@ -148,41 +148,70 @@ pub fn question_options(set: &EntitySet, settings: &str) -> Result<Pairs, String
 }
 
 /// Rows an answer was worked out from.
-pub fn answer_rows(answer: &Value) -> i64 {
+fn answer_rows(answer: &Value) -> i64 {
     answer["rows_counted"].as_f64().unwrap_or(0.0) as i64
 }
 
-/// A fingerprint of an answer's result: the groups and their values.
-pub fn answer_digest(answer: &Value) -> String {
-    crate::model_edit::digest(&answer["groups"].to_string())
+/// A fingerprint of an answer's result: each group's label and value.
+/// Values are rounded to 12 significant digits first, because DuckDB adds
+/// in parallel and a sum of fractions can differ in its last bits between
+/// runs of the same query on the same data.
+fn answer_digest(answer: &Value) -> String {
+    let groups: Vec<String> = answer["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|g| match g["value"].as_f64() {
+            Some(v) => format!("{}\t{v:.11e}", g["label"]),
+            None => format!("{}\t{}", g["label"], g["value"]),
+        })
+        .collect();
+    crate::model_edit::digest(&groups.join("\n"))
 }
 
 /// Whether a verified question still gives the answer that was checked.
-/// `unchanged` means the same result from the same number of rows;
-/// `data_changed` means the result or the rows differ, so the answer is
-/// no longer the one someone verified and should be checked again.
-pub fn freshness(question: &Question, answer: &Value) -> Value {
-    let rows_now = answer_rows(answer);
-    match &question.verified {
-        None => json!({
-            "state": "not_recorded",
-            "rows_now": rows_now,
-            "says": "This question was verified before Open Beam recorded the answer, so a change to the data cannot be detected.",
-        }),
-        Some((rows, digest)) if *rows == rows_now && *digest == answer_digest(answer) => json!({
-            "state": "unchanged",
-            "rows_when_verified": rows,
-            "rows_now": rows_now,
-            "says": "Same answer, from the same rows, as when it was verified.",
-        }),
-        Some((rows, _)) => json!({
-            "state": "data_changed",
-            "rows_when_verified": rows,
-            "rows_now": rows_now,
-            "says": format!(
-                "The data has changed since this was verified ({rows} rows then, {rows_now} now). Ask the dataset's owner to check it again."
+pub enum Freshness {
+    /// The same result from the same number of rows.
+    Unchanged { rows: i64 },
+    /// The result or the rows differ: no longer the answer someone checked.
+    Changed { then: i64, now: i64 },
+    /// Verified before answers were recorded, so a change cannot be seen.
+    NotRecorded { now: i64 },
+}
+
+impl Freshness {
+    pub fn of(question: &Question, answer: &Value) -> Self {
+        let now = answer_rows(answer);
+        match &question.verified {
+            None => Self::NotRecorded { now },
+            Some((then, digest)) if *then == now && *digest == answer_digest(answer) => Self::Unchanged { rows: now },
+            Some((then, _)) => Self::Changed { then: *then, now },
+        }
+    }
+
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged { .. })
+    }
+
+    pub fn says(&self) -> String {
+        match self {
+            Self::Unchanged { .. } => "Same answer, from the same rows, as when it was verified.".into(),
+            Self::Changed { then, now } => format!(
+                "The data has changed since this was verified ({then} rows then, {now} now). Ask the dataset's owner to check it again."
             ),
-        }),
+            Self::NotRecorded { .. } => {
+                "This question was verified before Open Beam recorded the answer, so a change to the data cannot be detected.".into()
+            }
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        let (state, then, now) = match self {
+            Self::Unchanged { rows } => ("unchanged", Some(*rows), *rows),
+            Self::Changed { then, now } => ("data_changed", Some(*then), *now),
+            Self::NotRecorded { now } => ("not_recorded", None, *now),
+        };
+        json!({ "state": state, "rows_when_verified": then, "rows_now": now, "says": self.says() })
     }
 }
 
@@ -872,37 +901,23 @@ pub async fn add_question(
     let set = &entry.set;
     let base = format!("/datasets/{}/about", set.name);
     let settings = encode(&form, QUESTION_KEYS);
-    // Only settings that can actually be answered are kept.
-    let usable = question_options(set, &settings).is_ok_and(|options| {
-        let pick = |key: &str| options.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        let aggregate = aggregate_of(setting(&decode(&settings), "agg"));
-        beam_odata::plan_summary(
-            set,
-            pick("group").unwrap_or_default(),
-            pick("measure"),
-            aggregate,
-            Bucket::Month,
-            pick("filter"),
-            1,
-        )
-        .is_ok()
-    });
-    if !usable {
-        return redirect(&format!("{base}?error=failed"));
-    }
-    // Record the answer as it was checked, so a later change to the data
-    // shows instead of passing silently under the "verified" mark.
+    // Only settings that can actually be answered are kept, and the answer
+    // as it was checked is recorded, so a later change to the data shows
+    // instead of passing silently under the "verified" mark.
     let checked = match question_options(set, &settings) {
         Ok(options) => crate::api::summary(&state, &account, &set.name, &options).await.ok(),
         Err(_) => None,
     };
-    let fingerprint = checked.as_ref().map(|a| (answer_rows(a), answer_digest(a)));
+    let Some(checked) = checked else {
+        return redirect(&format!("{base}?error=failed"));
+    };
+    let digest = answer_digest(&checked);
     match state.accounts.add_question(
         &set.name,
         setting(&form, "question").unwrap_or(""),
         &settings,
         account.id,
-        fingerprint.as_ref().map(|(rows, digest)| (*rows, digest.as_str())),
+        Some((answer_rows(&checked), &digest)),
     ) {
         Ok(_) => redirect(&format!("{base}?ok=question")),
         Err(e) => redirect(&format!("{base}?error={}", error_code(&e))),
@@ -1154,5 +1169,36 @@ mod exact_tests {
         assert_eq!(exact_number("0.0000001"), "0.0000001");
         assert_eq!(exact_number("1e+20"), "1e+20");
         assert_eq!(exact_number("nan"), "nan");
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    fn answer(value: f64) -> Value {
+        json!({ "rows_counted": 2.0, "groups": [{ "label": "EU", "value": value }] })
+    }
+
+    fn verified_as(checked: &Value) -> Question {
+        Question {
+            id: 1,
+            dataset: "d".into(),
+            question: "q".into(),
+            settings: String::new(),
+            approved_by: None,
+            approved_at: String::new(),
+            verified: Some((answer_rows(checked), answer_digest(checked))),
+        }
+    }
+
+    #[test]
+    fn last_bit_noise_in_a_sum_is_not_a_change_but_a_real_difference_is() {
+        let question = verified_as(&answer(0.1 + 0.2));
+        assert!(Freshness::of(&question, &answer(0.3)).is_unchanged());
+        assert!(matches!(
+            Freshness::of(&question, &answer(0.31)),
+            Freshness::Changed { then: 2, now: 2 }
+        ));
     }
 }

@@ -66,9 +66,9 @@ async fn drawn(
     let cut = points.len() > limit;
     points.truncate(limit);
     let mut facts = answer["worked_out_as"].as_str().unwrap_or_default().to_string();
-    let check = crate::curate::freshness(question, &answer);
-    if check["state"] == "data_changed" {
-        facts = format!("{facts} {}", check["says"].as_str().unwrap_or_default());
+    let check = crate::curate::Freshness::of(question, &answer);
+    if matches!(check, crate::curate::Freshness::Changed { .. }) {
+        facts = format!("{facts} {}", check.says());
     }
     Ok((points, line, cut, facts))
 }

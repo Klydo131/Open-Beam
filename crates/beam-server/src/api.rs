@@ -172,21 +172,21 @@ pub async fn answer_question(state: &Arc<AppState>, account: &Account, name: &st
         )
     })?;
     let mut answer = summary(state, account, &entry.set.name, &options).await?;
-    let check = crate::curate::freshness(&question, &answer);
+    let check = crate::curate::Freshness::of(&question, &answer);
     let filter = options.iter().find(|(k, _)| k == "filter").map(|(_, v)| v.as_str());
     answer["provenance"] = provenance(
         "verified_question",
         &entry.set.name,
         filter,
         answer["rows_counted"].as_f64().unwrap_or(0.0),
-        check["state"] == "unchanged",
+        check.is_unchanged(),
     );
     Ok(json!({
         "question": question.question,
         "verified_by": question.approved_by,
         "verified_at": question.approved_at,
-        "still_verified": check["state"] == "unchanged",
-        "check": check,
+        "still_verified": check.is_unchanged(),
+        "check": check.json(),
         "computed_with": Value::Object(options.into_iter().map(|(k, v)| (k, Value::String(v))).collect()),
         "answer": answer,
     }))
