@@ -187,6 +187,9 @@ pub struct Engine {
     adding: Mutex<()>,
     /// Longest a single query may run before it is cancelled, in milliseconds.
     query_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Set once the engine reports an internal error, after which it
+    /// refuses all work until the process is restarted.
+    stopped: std::sync::atomic::AtomicBool,
     datasets: RwLock<Vec<Dataset>>,
     /// Column-store copies of file datasets, by dataset name.
     cache: Mutex<std::collections::HashMap<String, PathBuf>>,
@@ -314,6 +317,7 @@ impl Engine {
         }
         Ok(Self {
             query_timeout_ms: std::sync::atomic::AtomicU64::new(DEFAULT_QUERY_TIMEOUT.as_millis() as u64),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             conn: Mutex::new(conn),
             adding: Mutex::new(()),
             datasets: RwLock::new(datasets),
@@ -945,6 +949,11 @@ impl Engine {
             .saturating_sub(started.elapsed())
             .max(std::time::Duration::from_millis(1));
         let result = limited(conn, left, work);
+        if let Err(EngineError::Database(e)) = &result {
+            if is_fatal(&e.to_string()) {
+                self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         record(match &result {
             Ok(_) => Outcome::Ok,
             Err(EngineError::TimedOut) => Outcome::TimedOut,
@@ -952,6 +961,13 @@ impl Engine {
             Err(_) => Outcome::Failed,
         });
         result
+    }
+
+    /// Whether the engine has stopped after an internal error. It then
+    /// refuses every query until the process restarts, so the server should
+    /// exit and be started again.
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Runs a `SELECT` and returns its result as a Parquet file. The file is
@@ -1264,6 +1280,12 @@ fn limited<T>(
         }
         other => other,
     }
+}
+
+/// Whether an engine error means the engine has stopped: after an internal
+/// error it refuses all further work until it is opened again.
+fn is_fatal(message: &str) -> bool {
+    message.starts_with("INTERNAL Error") || message.contains("database has been invalidated")
 }
 
 /// Wraps an uploaded file's source so its rows carry their file position and
@@ -2170,6 +2192,25 @@ mod tests {
                 refused.as_ref().err()
             );
         }
+    }
+
+    #[test]
+    fn internal_errors_are_told_from_ordinary_ones() {
+        // As the engine words them: the error itself, then every call after it.
+        assert!(is_fatal(
+            "INTERNAL Error: Scalar function \"||\" threw an execution error"
+        ));
+        assert!(is_fatal(
+            "FATAL Error: Failed: database has been invalidated because of a previous fatal error."
+        ));
+        for ordinary in [
+            "Out of Memory Error: could not allocate block",
+            "INTERRUPT Error: Interrupted!",
+            "Binder Error: Referenced column \"x\" not found",
+        ] {
+            assert!(!is_fatal(ordinary), "{ordinary}");
+        }
+        assert!(!Engine::open(&[]).unwrap().stopped());
     }
 
     #[test]

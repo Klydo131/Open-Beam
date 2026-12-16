@@ -4,7 +4,7 @@
 #   docker volume create beam
 #   docker run --rm -v beam:/data -e BEAM_ADMIN_PASSWORD='a long password' \
 #     ghcr.io/klydo131/open-beam create-admin admin
-#   docker run -d -p 127.0.0.1:8787:8787 -v beam:/data ghcr.io/klydo131/open-beam
+#   docker run -d --restart unless-stopped -p 127.0.0.1:8787:8787 -v beam:/data ghcr.io/klydo131/open-beam
 #
 # Published only from release tags, with a signed build attestation.
 

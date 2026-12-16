@@ -252,7 +252,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(pages)
         .route("/static/app.css", get(web::stylesheet))
         .route("/static/logo.svg", get(web::logo))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route("/robots.txt", get(robots))
         .route("/.well-known/security.txt", get(security_txt))
         .fallback(web::not_found)
@@ -354,6 +354,15 @@ async fn guarded(state: Arc<AppState>, request: Request, next: Next) -> Response
         .entry(CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
     response
+}
+
+/// "ok" while queries can be answered; 503 once the engine has stopped.
+async fn healthz(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if state.engine.stopped() {
+        (StatusCode::SERVICE_UNAVAILABLE, "engine stopped")
+    } else {
+        (StatusCode::OK, "ok")
+    }
 }
 
 /// Every crawler, search engine and AI training bot is asked to stay out.

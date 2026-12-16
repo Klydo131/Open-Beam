@@ -315,6 +315,23 @@ async fn serve(config: config::Config, open: bool) -> Result<(), String> {
             curate::run_all(&sweeper).await;
         }
     });
+    // After an internal error the engine refuses all work until it is
+    // opened again, so the server stops rather than serve only errors, and a
+    // service manager set to restart it brings it back.
+    let watched = state.clone();
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            ticks.tick().await;
+            if watched.engine.stopped() {
+                audit::flush();
+                eprintln!(
+                    "The query engine stopped after an internal error; Open Beam is exiting so it can be restarted."
+                );
+                std::process::exit(1);
+            }
+        }
+    });
     if let Some(postgres) = postgres {
         tokio::spawn(postgres::serve(postgres, state.clone()));
     }

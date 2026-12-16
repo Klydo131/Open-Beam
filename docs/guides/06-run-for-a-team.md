@@ -62,7 +62,17 @@ sign-in and every other form fail.
 ## Step 4: Keep it running
 
 Use your operating system's service manager (systemd on Linux, Task Scheduler
-or a service wrapper on Windows) to start Open Beam at boot.
+or a service wrapper on Windows) to start Open Beam at boot, and to start it
+again if it stops. If the query engine ever fails inside, Open Beam exits
+on purpose rather than answer every request with an error, so a restart
+brings it back:
+
+```text
+[Service]
+Restart=on-failure
+```
+
+With Docker, use `--restart unless-stopped`.
 
 ## Step 5: Add your team
 

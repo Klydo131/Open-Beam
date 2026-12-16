@@ -76,6 +76,12 @@ Against attacks that need no account:
   written values; and refuses a column built from a long chain of other
   columns' names, which the engine expands in full without being
   interruptible.
+- **Run Open Beam under something that restarts it.** After an internal
+  error the query engine refuses all work until it is opened again, so
+  Open Beam then reports 503 at `/healthz` and exits with status 1 within
+  two seconds, rather than keep serving only errors. Use
+  `--restart unless-stopped` with Docker, or `Restart=on-failure` with
+  systemd.
 - **Compressed uploads may stand for at most 256 MB.** An Excel file is
   measured as it is unpacked. A Parquet file is measured before it is
   read: its compressed pages from its own record, then what they stand
