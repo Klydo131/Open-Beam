@@ -53,7 +53,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
 
 - [x] Charts on dataset pages: bars and lines, grouped by column or period
 - [ ] Dashboards built from panels
-- [ ] Saved views
+- [x] Saved views
 - [ ] Scheduled refresh and other automation
 - [x] Export to CSV and Excel
 

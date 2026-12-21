@@ -262,6 +262,8 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
         Some("contact-added") => Some("Added to your contacts."),
         Some("contact-removed") => Some("Removed from your contacts."),
         Some("discarded") => Some("Draft discarded."),
+        Some("view-saved") => Some("View saved. Find it at the top of this page."),
+        Some("view-removed") => Some("View removed. The data is unchanged."),
         Some("token-revoked") => Some("Token revoked. Anything using it can no longer connect."),
         _ => None,
     };
@@ -279,6 +281,11 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
         Some("confirm") => Some("Tick the box to confirm.".to_string()),
         Some("tokens") => Some(AccountError::TooManyTokens.to_string()),
         Some("name-taken") => Some("That dataset name is already in use. Choose another.".to_string()),
+        Some("view") => Some(format!(
+            "That view was not saved. Give it a name of up to {} characters; if it has one, choose fewer columns.",
+            beam_accounts::MAX_VIEW_NAME_CHARS
+        )),
+        Some("views-full") => Some(AccountError::TooMany("saved views").to_string()),
         Some(_) => Some("That did not work. Please try again.".to_string()),
         None => None,
     };
@@ -567,7 +574,7 @@ pub async fn home(State(state): App, Query(query): Query<HashMap<String, String>
         }
         div class={ "stacks" @if picked.is_some() { " with-inspector" } } {
             div.lanes { (stacks::lanes(&lanes, &facts, picked.map(|e| e.set.name.as_str()))) }
-            @if let Some(entry) = picked { (stacks::inspector(&state, entry, &facts)) }
+            @if let Some(entry) = picked { (stacks::inspector(&state, signed.session.account.id, entry, &facts)) }
         }
         details.panel {
             summary { "Use this data in Excel or Power BI" }

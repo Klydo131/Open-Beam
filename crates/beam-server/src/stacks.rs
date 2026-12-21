@@ -196,7 +196,7 @@ pub fn counters(entries: &[Entry], facts: &Facts) -> Markup {
 }
 
 /// The inspector for the chosen dataset.
-pub fn inspector(state: &AppState, entry: &Entry, facts: &Facts) -> Markup {
+pub fn inspector(state: &AppState, account: i64, entry: &Entry, facts: &Facts) -> Markup {
     let set = &entry.set;
     let notes: HashMap<String, String> = state
         .accounts
@@ -207,6 +207,7 @@ pub fn inspector(state: &AppState, entry: &Entry, facts: &Facts) -> Markup {
         .collect();
     let questions = state.accounts.questions(&set.name).unwrap_or_default();
     let watches = facts.watches(&set.name);
+    let views = state.accounts.views(account, &set.name).unwrap_or_default();
     let base = format!("/datasets/{}", set.name);
     let explained: Vec<(&str, &str)> = set
         .properties
@@ -233,6 +234,12 @@ pub fn inspector(state: &AppState, entry: &Entry, facts: &Facts) -> Markup {
                 }
                 @if explained.len() > INSPECTOR_COLUMNS {
                     p.hint { a href={ (base) "/about" } { "All " (explained.len()) " meanings" } }
+                }
+            }
+            @if !views.is_empty() {
+                h3 { "Your views" }
+                ul.plain {
+                    @for view in &views { li { a href=(crate::views::address(&set.name, view)) { (view.name) } } }
                 }
             }
             h3 { "Verified questions" }

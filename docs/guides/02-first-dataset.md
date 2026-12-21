@@ -111,11 +111,28 @@ sorted, filtered, charted, put in a Pivot and downloaded like any other.
   `IF(ISBLANK(amount), 0, amount)` when you do want a zero. Dividing by
   zero gives an empty value.
 - Up to three per view. The columns live in the page's address, so a
-  bookmark or a link to a colleague keeps them. A downloaded workbook's
+  [saved view](#saved-views), a bookmark or a link to a colleague keeps them. A downloaded workbook's
   About sheet lists each one's formula.
 - A formula can only read the row it is on. It is checked before it runs:
   a name that is not a column, or a value of the wrong kind, is explained
   instead.
+
+### Saved views
+
+Filter, sort, choose columns or add calculated ones until the table shows
+what you need, then type a name beside **Save this view as** and select
+**Save view**.
+
+- Your views are listed above the table, and in **Details** when you choose
+  the dataset on the home page.
+- Nobody else sees them in Open Beam, administrators included. To show one
+  to a colleague, send them the page's address; they see it only if they
+  may read the dataset.
+- What is kept is the way of looking, not the rows: opening a view always
+  shows the data as it is now.
+- To change a view, open it, change it, and save it under the same name. To
+  remove it, open it and select **Remove this view**.
+- Up to 50 for each dataset. They are deleted with the dataset.
 
 ### Two groupings at once: Pivot
 

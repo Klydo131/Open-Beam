@@ -664,6 +664,162 @@ async fn changing_your_own_password() {
 // ------------------------------------------------------------------- pages
 
 #[tokio::test]
+async fn a_view_can_be_saved_opened_and_removed_by_its_owner_only() {
+    let site = site(false, 100);
+    let (bob, bob_csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let (ada, ada_csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let bob_id = account_id(&site, "bob");
+    let held = |id: i64| site.state.accounts.views(id, "sales").unwrap();
+
+    // The whole table has nothing to save; a filtered one does.
+    let whole = get(&site, "/datasets/sales", Some(&bob)).await;
+    assert!(!whole.body.contains("Save this view as"));
+    let settings = "sort=amount&dir=desc&column=region&op=contains&value=eu&cols=region&cols=amount&calc_name=twice&calc=amount+*+2";
+    let here = format!("/datasets/sales?{settings}");
+    let shown = get(&site, &here, Some(&bob)).await;
+    assert!(shown.body.contains("Save this view as") && !shown.body.contains("Your views"));
+    // The form carries the view as the page itself wrote it.
+    assert!(shown.body.contains(&format!(
+        "name=\"settings\" value=\"{}\"",
+        settings.replace('&', "&amp;")
+    )));
+    // One that does not work is not offered for keeping.
+    let broken = get(&site, "/datasets/sales?column=amount&op=gt&value=lots", Some(&bob)).await;
+    assert!(!broken.body.contains("Save this view as"));
+
+    // Only a view's own settings are kept, whatever else is sent.
+    let sent = format!("{settings}&page=3&ok=deleted&csrf=x");
+    let save = [("name", "Big <EU> sales"), ("settings", sent.as_str())];
+    let forged = submit(&site, &bob, "wrong", "/datasets/sales/views", &save).await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    assert!(held(bob_id).is_empty());
+    let saved = submit(&site, &bob, &bob_csrf, "/datasets/sales/views", &save).await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER, "{}", saved.body);
+    let to = saved.headers["location"].to_str().unwrap().to_string();
+    assert_eq!(to, format!("{here}&ok=view-saved"));
+    assert_eq!(held(bob_id)[0].settings, settings);
+    let id = held(bob_id)[0].id;
+
+    let after = get(&site, &to, Some(&bob)).await;
+    assert!(after.body.contains("View saved."), "{}", after.body);
+    let link = format!(
+        "href=\"{}\" aria-current=\"true\">Big &lt;EU&gt; sales</a>",
+        here.replace('&', "&amp;")
+    );
+    assert!(after.body.contains(&link), "{}", after.body);
+    assert!(after.body.contains("Remove this view") && !after.body.contains("Save this view as"));
+    let table = get(&site, "/datasets/sales", Some(&bob)).await;
+    assert!(table.body.contains("Big &lt;EU&gt; sales</a>") && !table.body.contains("Remove this view"));
+    assert!(get(&site, "/?pick=sales", Some(&bob)).await.body.contains("Your views"));
+
+    // It is private: an administrator neither sees nor removes it.
+    for page in [here.as_str(), "/?pick=sales"] {
+        assert!(!get(&site, page, Some(&ada)).await.body.contains("Big &lt;EU&gt;"));
+    }
+    let remove = format!("/datasets/sales/views/{id}/remove");
+    submit(&site, &ada, &ada_csrf, &remove, &[]).await;
+    assert_eq!(
+        submit(&site, &bob, "wrong", &remove, &[]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(held(bob_id).len(), 1);
+    let removed = submit(&site, &bob, &bob_csrf, &remove, &[]).await;
+    assert_eq!(removed.headers["location"], "/datasets/sales?ok=view-removed");
+    assert!(held(bob_id).is_empty());
+
+    // Problems come back with words, on the view that was being saved.
+    let long = "n".repeat(beam_accounts::MAX_VIEW_NAME_CHARS + 1);
+    let refused = submit(
+        &site,
+        &bob,
+        &bob_csrf,
+        "/datasets/sales/views",
+        &[("name", &long), ("settings", settings)],
+    )
+    .await;
+    let to = refused.headers["location"].to_str().unwrap().to_string();
+    assert_eq!(to, format!("{here}&error=view"));
+    assert!(get(&site, &to, Some(&bob))
+        .await
+        .body
+        .contains("That view was not saved."));
+}
+
+#[tokio::test]
+async fn a_view_whose_column_is_gone_says_so_instead_of_showing_everything() {
+    let site = site(false, 100);
+    let (cookie, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let bob = account_id(&site, "bob");
+    let gone = "This view uses a column this dataset does not have.";
+    for settings in [
+        "column=old&op=eq&value=1",
+        "column=old&op=empty&value=",
+        "sort=old&dir=asc",
+        "cols=old&cols=region",
+    ] {
+        site.state.accounts.save_view(bob, "sales", "kept", settings).unwrap();
+        let shown = get(&site, &format!("/datasets/sales?{settings}"), Some(&cookie)).await;
+        assert!(shown.body.contains(gone), "{settings}");
+        // It can still be removed, and is not handed out as a file.
+        assert!(shown.body.contains("Remove this view"), "{settings}");
+        for kind in ["csv", "xlsx"] {
+            let file = get(
+                &site,
+                &format!("/datasets/sales/export.{kind}?{settings}"),
+                Some(&cookie),
+            )
+            .await;
+            assert_eq!(file.status, StatusCode::BAD_REQUEST, "{kind} {settings}");
+        }
+    }
+    // A filter left empty filters nothing, so nothing is missing.
+    let empty = get(&site, "/datasets/sales?column=old&op=eq&value=", Some(&cookie)).await;
+    assert!(!empty.body.contains(gone));
+    // Removing a calculated column takes the sort and filter on it along.
+    let twice = "/datasets/sales?sort=twice&dir=asc&column=twice&op=gt&value=1&calc_name=twice&calc=amount*2";
+    let page = get(&site, twice, Some(&cookie)).await;
+    assert!(
+        page.body.contains("<a href=\"/datasets/sales\">Remove</a>"),
+        "{}",
+        page.body
+    );
+}
+
+#[tokio::test]
+async fn views_cannot_be_saved_on_data_a_person_may_not_read() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let ada_id = account_id(&site, "ada");
+    site.state
+        .accounts
+        .create_upload("private_plan", ada_id, "p1.csv")
+        .unwrap();
+    let mut answers = Vec::new();
+    for name in ["private_plan", "nothing_here"] {
+        let uri = format!("/datasets/{name}/views");
+        let fields = [("name", "mine"), ("settings", "sort=a")];
+        let reply = submit(&site, &bob, &csrf, &uri, &fields).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        answers.push(reply.body);
+    }
+    assert_eq!(answers[0], answers[1], "a hidden dataset looks like a missing one");
+    assert_eq!(
+        site.state.accounts.curation_count("private_plan").unwrap(),
+        [0, 0, 0, 0]
+    );
+    // Signed out, there is nothing to save to.
+    let out = post(
+        &site,
+        "/datasets/sales/views",
+        None,
+        &[("name", "x"), ("settings", "sort=id")],
+    )
+    .await;
+    assert_ne!(out.status, StatusCode::OK);
+    assert_eq!(site.state.accounts.curation_count("sales").unwrap(), [0, 0, 0, 0]);
+}
+
+#[tokio::test]
 async fn dataset_pages_show_sort_filter_and_page_through_rows() {
     let site = site(false, 100);
     let (cookie, _) = sign_in(&site, "bob", USER_PASSWORD).await;
@@ -4478,7 +4634,7 @@ async fn a_preview_lists_the_change_and_applying_makes_it_live_and_saves_it() {
     assert!(shown.body.contains("Removes link of_item"), "{}", shown.body);
     assert!(
         shown.body.contains(
-            "Removes the joined dataset sales_with_many, with its 1 description, 0 verified questions and 0 watches"
+            "Removes the joined dataset sales_with_many, with its 1 description, 0 verified questions, 0 watches and 0 saved views"
         ),
         "{}",
         shown.body
@@ -4495,7 +4651,7 @@ async fn a_preview_lists_the_change_and_applying_makes_it_live_and_saves_it() {
     assert!(site.state.engine.dataset("sales_with_many").is_none());
     assert_eq!(
         site.state.accounts.curation_count("sales_with_many").unwrap(),
-        [0, 0, 0]
+        [0, 0, 0, 0]
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), SALE_AND_ITEM);
 }
@@ -4656,7 +4812,7 @@ async fn a_remade_join_loses_what_described_its_old_data_and_files_keep_lf() {
     let sent = recipe.replace('\n', "\r\n");
     let (shown, digest) = preview(&site, &ada, &csrf, &sent).await;
     assert!(
-        shown.body.contains("Makes the joined dataset sales_with_many again, from its new link, removing its 1 description, 0 verified questions and 0 watches"),
+        shown.body.contains("Makes the joined dataset sales_with_many again, from its new link, removing its 1 description, 0 verified questions, 0 watches and 0 saved views"),
         "{}",
         shown.body
     );
@@ -4671,7 +4827,7 @@ async fn a_remade_join_loses_what_described_its_old_data_and_files_keep_lf() {
     assert_eq!(applied.status, StatusCode::SEE_OTHER, "{}", applied.body);
     assert_eq!(
         site.state.accounts.curation_count("sales_with_many").unwrap(),
-        [0, 0, 0]
+        [0, 0, 0, 0]
     );
     let saved = std::fs::read_to_string(site.state.model_path.clone().unwrap()).unwrap();
     assert!(!saved.contains('\r'));

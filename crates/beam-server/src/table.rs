@@ -8,7 +8,7 @@ use crate::app::AppState;
 use crate::auth::Signed;
 use crate::catalog::{self, Entry};
 use crate::feed;
-use crate::web::{layout, message_page, page, require_signed_in};
+use crate::web::{self, layout, message_page, page, require_signed_in};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -141,14 +141,22 @@ impl View<'_> {
     }
 }
 
+const MISSING_COLUMN: &str = "This view uses a column this dataset does not have. Choose the columns again.";
+
 pub fn view<'a>(set: &'a EntitySet, query: &'a TableQuery) -> View<'a> {
     let sort = query.sort.as_deref().filter(|column| set.property(column).is_some());
     let op = query.op.as_deref().unwrap_or("");
     let value = query.value.as_deref().unwrap_or("").trim();
     let filter_column = query.column.as_deref().and_then(|column| set.property(column));
-    let (mut filter, mut problem) = (None, None);
+    let filtering = !value.is_empty() || !needs_value(op);
+    // An address can outlive a column it names. Leaving that part out in
+    // silence would show, or download, every row as if it were the few.
+    let gone = |column: &String| set.property(column).is_none();
+    let missing =
+        query.sort.iter().chain(&query.cols).any(gone) || (filtering && query.column.as_ref().is_some_and(gone));
+    let (mut filter, mut problem) = (None, missing.then_some(MISSING_COLUMN));
     if let Some(property) = filter_column {
-        if !value.is_empty() || !needs_value(op) {
+        if filtering {
             match filter_expression(property, op, value) {
                 Ok(expression) => filter = Some(expression),
                 Err(message) => problem = Some(message),
@@ -267,7 +275,11 @@ fn calculated_columns(set: &EntitySet, query: &TableQuery, view: &View, problem:
     let without = |index: usize| {
         let mut kept = query.clone();
         kept.calc.remove(index);
-        kept.cols.retain(|c| *c != query.calc[index].0);
+        let gone = &query.calc[index].0;
+        kept.cols.retain(|c| c != gone);
+        // So nothing is left sorting or filtering by a column that is gone.
+        kept.sort = kept.sort.filter(|c| c != gone);
+        kept.column = kept.column.filter(|c| c != gone);
         table_link(set, &kept, 1, None)
     };
     let direction = if view.descending { "desc" } else { "asc" };
@@ -310,7 +322,7 @@ fn calculated_columns(set: &EntitySet, query: &TableQuery, view: &View, problem:
                 code { "YEAR" } ", " code { "MONTH" } ", " code { "DAY" } ", "
                 code { "UPPER" } ", " code { "LOWER" } ", " code { "TRIM" } ", " code { "LEN" } ", " code { "LEFT" } ", " code { "RIGHT" } ". "
                 "Text goes in double quotes. Unlike a spreadsheet, an empty value stays empty rather than counting as 0, and dividing by zero gives an empty value. "
-                "The column lasts as long as this address: bookmark it, download it, or chart it."
+                "The column lasts as long as this address: save the view, download it, or chart it."
             }
         }
     }
@@ -547,6 +559,16 @@ pub async fn dataset(
         }
         feed_query.finish()
     });
+    let saved = state
+        .accounts
+        .views(signed.session.account.id, &set.name)
+        .unwrap_or_default();
+    let works = problem.is_none() && calc_problem.is_none();
+    let told: std::collections::HashMap<String, String> = pairs
+        .iter()
+        .filter(|(key, _)| key == "ok" || key == "error")
+        .cloned()
+        .collect();
     let direction = |descending: bool| if descending { "desc" } else { "asc" };
     let clear = TableQuery {
         cols: query.cols.clone(),
@@ -567,6 +589,8 @@ pub async fn dataset(
             }
         }
         (dataset_tabs(set, Tab::Table, &carried, can_manage(&signed, &entry)))
+        (web::notice(&told))
+        (crate::views::links(set, &saved, &here))
         @for note in &repeats { p.notice role="status" { (note) } }
         (crate::model::card(&state, &set.name))
         (crate::learn::spot("filter", "choose a column, a condition and a value, then Apply."))
@@ -629,6 +653,7 @@ pub async fn dataset(
             }
         }
         (calculated_columns(set, &query, &view, calc_problem.as_deref()))
+        (crate::views::save_or_remove(set, &saved, &here, works, &signed.session.csrf))
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
         div.tablewrap.rows tabindex="0" role="region" aria-label="Rows" {
             table {

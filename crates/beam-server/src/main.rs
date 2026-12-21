@@ -30,6 +30,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod uploads;
+mod views;
 mod web;
 
 use beam_accounts::{Role, Store};

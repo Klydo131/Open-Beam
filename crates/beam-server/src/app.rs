@@ -211,6 +211,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/datasets/{name}/about", get(curate::about).post(curate::save_notes))
         .route("/datasets/{name}/questions", post(curate::add_question))
         .route("/datasets/{name}/questions/{id}/remove", post(curate::remove_question))
+        .route("/datasets/{name}/views", post(crate::views::save))
+        .route("/datasets/{name}/views/{id}/remove", post(crate::views::remove))
         .route("/datasets/{name}/watches", post(curate::add_watch))
         .route("/datasets/{name}/watches/{id}/run", post(curate::run_watch_now))
         .route("/datasets/{name}/watches/{id}/remove", post(curate::remove_watch))

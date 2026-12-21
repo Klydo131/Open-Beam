@@ -26,8 +26,8 @@ pub struct Plan {
     /// Plain-words lines: what is added, changed and removed.
     pub changes: Vec<String>,
     /// Joined datasets to remove, with what is kept about each:
-    /// `[descriptions, verified questions, watches]`.
-    pub removed_joins: Vec<(String, [u64; 3])>,
+    /// `[descriptions, verified questions, watches, saved views]`.
+    pub removed_joins: Vec<(String, [u64; 4])>,
     added_joins: Vec<String>,
     /// Joined datasets made again from a new recipe: what was written about
     /// them described the old data, so it goes too.
@@ -170,17 +170,12 @@ pub fn plan(state: &AppState, text: &str) -> Plan {
         match before.get(name) {
             None => plan.changes.push(format!("Makes the joined dataset {name}")),
             Some(old_recipe) if old_recipe != recipe => {
-                let Some([notes, questions, watches]) = kept(state, &mut plan, name) else {
+                let Some(counts) = kept(state, &mut plan, name) else {
                     continue;
                 };
                 let mut line = format!("Makes the joined dataset {name} again, from its new link");
-                if notes + questions + watches > 0 {
-                    line.push_str(&format!(
-                        ", removing its {}, {} and {}, which described the old data",
-                        count(notes, "description"),
-                        count(questions, "verified question"),
-                        count(watches, "watch")
-                    ));
+                if let Some(lost) = lost(counts) {
+                    line.push_str(&format!(", removing its {lost}, which described the old data"));
                 }
                 plan.changes.push(line);
                 plan.remade_joins.push(name.clone());
@@ -336,7 +331,7 @@ fn compare(old: &Model, new: &Model, was: &model::Checks, will: &model::Checks) 
 
 /// What is written about `name`, or a problem: a preview must never say
 /// nothing would be lost when it could not look.
-fn kept(state: &AppState, plan: &mut Plan, name: &str) -> Option<[u64; 3]> {
+fn kept(state: &AppState, plan: &mut Plan, name: &str) -> Option<[u64; 4]> {
     match state.accounts.curation_count(name) {
         Ok(counts) => Some(counts),
         Err(e) => {
@@ -468,6 +463,19 @@ fn save(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 // ------------------------------------------------------------------ pages
 
+/// What a dataset loses, from its [`kept`] counts; `None` for nothing.
+fn lost([notes, questions, watches, views]: [u64; 4]) -> Option<String> {
+    (notes + questions + watches + views > 0).then(|| {
+        format!(
+            "{}, {}, {} and {}",
+            count(notes, "description"),
+            count(questions, "verified question"),
+            count(watches, "watch"),
+            count(views, "saved view")
+        )
+    })
+}
+
 /// "1 watch", "2 watches".
 fn count(n: u64, one: &str) -> String {
     match (n, one.ends_with("ch")) {
@@ -578,11 +586,9 @@ fn plan_page(
                 } @else {
                     ul {
                         @for change in &plan.changes { li { (change) } }
-                        @for (name, [notes, questions, watches]) in &plan.removed_joins {
+                        @for (name, counts) in &plan.removed_joins {
                             li { "Removes the joined dataset " (name)
-                                @if notes + questions + watches > 0 {
-                                    ", with its " (count(*notes, "description")) ", " (count(*questions, "verified question")) " and " (count(*watches, "watch")) ""
-                                } }
+                                @if let Some(lost) = lost(*counts) { ", with its " (lost) } }
                         }
                     }
                 }

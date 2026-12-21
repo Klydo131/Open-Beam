@@ -66,7 +66,7 @@ pub enum AccountError {
     InvalidText,
     #[error("This dataset already has the most {0} allowed. Remove one you no longer need.")]
     TooMany(&'static str),
-    #[error("No such question or watch.")]
+    #[error("No such question, watch or view.")]
     ItemNotFound,
     #[error("{0}")]
     BadBackup(&'static str),
@@ -277,7 +277,9 @@ pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_PER_DATASET: i64 = 50;
 /// Most watches across all datasets, which bounds the hourly checks.
 pub const MAX_WATCHES: i64 = 500;
-/// Longest stored settings of a question or watch, in bytes.
+/// Longest name of a saved view.
+pub const MAX_VIEW_NAME_CHARS: usize = 60;
+/// Longest stored settings of a question, watch or view, in bytes.
 pub const MAX_SETTINGS_BYTES: usize = 4096;
 
 /// A signed-in browser.
@@ -389,6 +391,14 @@ impl Store {
                  approved_by INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
                  approved_at TEXT NOT NULL DEFAULT (datetime('now'))
              );
+             CREATE TABLE IF NOT EXISTS views (
+                 id         INTEGER PRIMARY KEY,
+                 account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                 dataset    TEXT NOT NULL COLLATE NOCASE,
+                 name       TEXT NOT NULL COLLATE NOCASE,
+                 settings   TEXT NOT NULL,
+                 UNIQUE (account_id, dataset, name)
+             );
              CREATE TABLE IF NOT EXISTS shares (
                  upload_id  INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
                  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -456,12 +466,13 @@ impl Store {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How many descriptions, verified questions and watches are kept for
+    /// How many descriptions, verified questions, watches and saved views
+    /// (everyone's) are kept for
     /// `dataset` (matched by name, as everywhere).
-    pub fn curation_count(&self, dataset: &str) -> Result<[u64; 3], AccountError> {
+    pub fn curation_count(&self, dataset: &str) -> Result<[u64; 4], AccountError> {
         let conn = self.conn();
-        let mut counts = [0; 3];
-        for (slot, table) in counts.iter_mut().zip(["notes", "questions", "watches"]) {
+        let mut counts = [0; 4];
+        for (slot, table) in counts.iter_mut().zip(DATASET_TABLES) {
             let n: i64 = conn.query_row(
                 &format!("SELECT count(*) FROM {table} WHERE dataset = ?1"),
                 [dataset],
@@ -1358,6 +1369,15 @@ pub struct Question {
     pub verified: Option<(i64, String)>,
 }
 
+/// One person's name for a way of looking at a dataset. `settings` is the
+/// query string of its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedView {
+    pub id: i64,
+    pub name: String,
+    pub settings: String,
+}
+
 /// What a watch checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchKind {
@@ -1427,8 +1447,11 @@ pub struct Watch {
     pub value: Option<f64>,
 }
 
+/// Tables holding what people keep about a dataset, matched by its name.
+const DATASET_TABLES: [&str; 4] = ["notes", "questions", "watches", "views"];
+
 fn forget_curation(conn: &Connection, dataset: &str) -> Result<(), rusqlite::Error> {
-    for table in ["notes", "questions", "watches"] {
+    for table in DATASET_TABLES {
         conn.execute(&format!("DELETE FROM {table} WHERE dataset = ?1"), [dataset])?;
     }
     Ok(())
@@ -1585,6 +1608,58 @@ impl Store {
         let removed = self.conn().execute(
             "DELETE FROM questions WHERE id = ?1 AND dataset = ?2",
             rusqlite::params![id, dataset],
+        )?;
+        if removed == 0 {
+            return Err(AccountError::ItemNotFound);
+        }
+        Ok(())
+    }
+
+    /// The views `account` saved on `dataset`, by name.
+    pub fn views(&self, account: i64, dataset: &str) -> Result<Vec<SavedView>, AccountError> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("SELECT id, name, settings FROM views WHERE account_id = ?1 AND dataset = ?2 ORDER BY name")?;
+        let views = statement
+            .query_map(rusqlite::params![account, dataset], |row| {
+                Ok(SavedView {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    settings: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(views)
+    }
+
+    /// Saves a view, replacing the one of the same name if there is one.
+    pub fn save_view(&self, account: i64, dataset: &str, name: &str, settings: &str) -> Result<(), AccountError> {
+        let name = clean_text(name, MAX_VIEW_NAME_CHARS, false)?;
+        if name.is_empty() || settings.len() > MAX_SETTINGS_BYTES {
+            return Err(AccountError::InvalidText);
+        }
+        let conn = self.conn();
+        let others: i64 = conn.query_row(
+            "SELECT count(*) FROM views WHERE account_id = ?1 AND dataset = ?2 AND name <> ?3",
+            rusqlite::params![account, dataset, name],
+            |row| row.get(0),
+        )?;
+        if others >= MAX_PER_DATASET {
+            return Err(AccountError::TooMany("saved views"));
+        }
+        conn.execute(
+            "INSERT INTO views (account_id, dataset, name, settings) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (account_id, dataset, name) DO UPDATE SET name = excluded.name, settings = excluded.settings",
+            rusqlite::params![account, dataset, name, settings],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a view, but only one of this account's on the dataset named.
+    pub fn remove_view(&self, account: i64, dataset: &str, id: i64) -> Result<(), AccountError> {
+        let removed = self.conn().execute(
+            "DELETE FROM views WHERE id = ?1 AND account_id = ?2 AND dataset = ?3",
+            rusqlite::params![id, account, dataset],
         )?;
         if removed == 0 {
             return Err(AccountError::ItemNotFound);
@@ -2023,6 +2098,58 @@ mod tests {
             store.add_question("full", "one more", "group=a", admin.id, None),
             Err(AccountError::TooMany(_))
         ));
+    }
+
+    #[test]
+    fn saved_views_belong_to_one_person_and_go_with_the_dataset() {
+        let (store, admin) = store_with_admin();
+        let bob = store.create("bob", "another long password", Role::User).unwrap();
+        let upload = store.create_upload("budget", admin.id, "a1.csv").unwrap();
+        store.save_view(bob.id, "budget", " EU only ", "column=region").unwrap();
+        // The same name, however it is written, is the same view.
+        store.save_view(bob.id, "BUDGET", "eu ONLY", "sort=amount").unwrap();
+        let views = store.views(bob.id, "Budget").unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(
+            (views[0].name.as_str(), views[0].settings.as_str()),
+            ("eu ONLY", "sort=amount")
+        );
+
+        // Nobody else sees it or can remove it, administrators included.
+        assert!(store.views(admin.id, "budget").unwrap().is_empty());
+        for (account, dataset) in [(admin.id, "budget"), (bob.id, "other")] {
+            assert!(matches!(
+                store.remove_view(account, dataset, views[0].id),
+                Err(AccountError::ItemNotFound)
+            ));
+        }
+        for (name, settings) in [
+            ("  ", "sort=a".to_string()),
+            ("a\u{7}", "sort=a".to_string()),
+            ("long", "x".repeat(MAX_SETTINGS_BYTES + 1)),
+        ] {
+            assert!(matches!(
+                store.save_view(bob.id, "budget", name, &settings),
+                Err(AccountError::InvalidText)
+            ));
+        }
+        for n in 1..MAX_PER_DATASET {
+            store.save_view(bob.id, "budget", &format!("v{n}"), "sort=a").unwrap();
+        }
+        assert!(matches!(
+            store.save_view(bob.id, "budget", "one more", "sort=a"),
+            Err(AccountError::TooMany(_))
+        ));
+        store
+            .save_view(bob.id, "budget", "v1", "sort=b")
+            .expect("replacing one is allowed when full");
+
+        assert_eq!(
+            store.curation_count("budget").unwrap(),
+            [0, 0, 0, MAX_PER_DATASET.unsigned_abs()]
+        );
+        store.delete_upload(upload.id).unwrap();
+        assert!(store.views(bob.id, "budget").unwrap().is_empty());
     }
 
     #[test]

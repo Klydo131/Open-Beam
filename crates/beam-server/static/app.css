@@ -103,6 +103,7 @@ a.quiet:hover, button.quiet:hover { background: var(--raised); text-decoration: 
 .card span { color: var(--muted); font-size: 0.9rem; }
 
 .filter, .inline { display: flex; flex-wrap: wrap; align-items: end; gap: 0.6rem; margin: 0 0 1rem; }
+.filter > :is(span, .hint) { margin: 0; align-self: center; }
 .filter label { margin: 0; align-self: center; color: var(--muted); font-weight: 400; }
 .inline label { margin-top: 0; }
 .inline > div { min-width: 0; max-width: 100%; }
@@ -133,6 +134,9 @@ td.null { color: var(--muted); }
 .tablewrap + form { margin-top: 1rem; }
 .pager { display: flex; align-items: center; gap: 1.25rem; margin-top: 0.9rem; color: var(--muted); }
 
+.saved-views { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.5rem; margin: 0 0 1rem; color: var(--muted); }
+.saved-views a { padding: 0.15rem 0.7rem; overflow-wrap: anywhere; }
+.saved-views a[aria-current] { border-color: var(--accent); font-weight: 600; }
 .tabs { display: flex; gap: 0.25rem; margin: 0 0 1rem; border-bottom: 1px solid var(--border); }
 .tabs a { padding: 0.4rem 0.9rem; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tabs a:hover { color: var(--text); text-decoration: none; }
