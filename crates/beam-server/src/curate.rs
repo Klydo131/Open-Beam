@@ -412,7 +412,7 @@ async fn profile_section(state: &Arc<AppState>, set: &EntitySet, numbers: &[&Pro
                         (show(figures[0].as_ref())) @if figures[0].as_deref() == Some("1") { " row. " } @else { " rows. " } "Compare the row count and totals with the source to confirm nothing was lost or counted twice. "
                         "Half of the values lie between the 25th and 75th percentiles."
                     }
-                    div.tablewrap {
+                    div.tablewrap tabindex="0" role="region" aria-label="Column figures" {
                         table {
                             thead { tr {
                                 th { "Column" } th.num { "Values" } th.num { "Total" } th.num { "Smallest" }
@@ -689,7 +689,7 @@ pub async fn about(
                         placeholder="What one row is, where the data comes from, and how it should and should not be added up." {
                         (notes.get("").map(String::as_str).unwrap_or(""))
                     }
-                    div.tablewrap {
+                    div.tablewrap tabindex="0" role="region" aria-label="Column meanings" {
                         table {
                             thead { tr { th { "Column" } th { "Meaning" } } }
                             tbody {
@@ -1067,7 +1067,7 @@ pub async fn overview(State(state): App, headers: HeaderMap) -> Response {
         @if watches.is_empty() {
             p.empty { "No watches on datasets you can see." }
         } @else {
-            div.tablewrap {
+            div.tablewrap tabindex="0" role="region" aria-label="Watches" {
                 table {
                     thead { tr { th { "Status" } th { "Watch" } th { "Dataset" } th { "Latest result" } th { "Checked (UTC)" } } }
                     tbody {

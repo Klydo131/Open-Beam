@@ -553,6 +553,7 @@ pub async fn dataset(
         calc: query.calc.clone(),
         ..TableQuery::default()
     };
+    let unfiltered = table_link(set, &clear, 1, view.sort.map(|c| (c, direction(view.descending))));
 
     let repeats = crate::model::repeat_notes(&state, &signed.session.account, &set.name).await;
     let body = html! {
@@ -596,7 +597,7 @@ pub async fn dataset(
             }
             input name="value" value=(view.value) aria-label="Value" placeholder="value";
             button type="submit" { "Apply" }
-            @if filtered { a.quiet.button href=(table_link(set, &clear, 1, view.sort.map(|c| (c, direction(view.descending))))) { "Clear" } }
+            @if filtered { a.quiet.button href=(&unfiltered) { "Clear" } }
         }
         // Basic hides these controls, never their existence: people who
         // start in a reduced interface know less of what the full one can
@@ -629,7 +630,7 @@ pub async fn dataset(
         }
         (calculated_columns(set, &query, &view, calc_problem.as_deref()))
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
-        div.tablewrap {
+        div.tablewrap.rows tabindex="0" role="region" aria-label="Rows" {
             table {
                 thead {
                     tr {
@@ -654,12 +655,24 @@ pub async fn dataset(
                 }
             }
         }
-        @if rows.is_empty() && problem.is_none() { p.empty { "No rows match." } }
+        @if rows.is_empty() && problem.is_none() {
+            p.empty {
+                @if total > 0 {
+                    "There are no rows on page " (thousands(page_number)) ". "
+                    a href=(table_link(set, &query, 1, None)) { "Go to the first page" }
+                } @else if filtered {
+                    "No rows match this filter. "
+                    a href=(&unfiltered) { "Show all rows" }
+                } @else {
+                    "This dataset has no rows."
+                }
+            }
+        }
         nav.pager aria-label="Pages" {
             @if !rows.is_empty() {
                 span { "Rows " (thousands(first)) "–" (thousands(last)) " of " (thousands(total)) }
             }
-            @if page_number > 1 { a href=(table_link(set, &query, page_number - 1, None)) { "Previous" } }
+            @if page_number > 1 && !rows.is_empty() { a href=(table_link(set, &query, page_number - 1, None)) { "Previous" } }
             @if has_next { a href=(table_link(set, &query, page_number + 1, None)) { "Next" } }
         }
         @if let Some(ran) = &ran { (ran) }

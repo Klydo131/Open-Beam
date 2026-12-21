@@ -14,13 +14,14 @@ use crate::feed;
 use crate::stacks;
 use axum::extract::{Form, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, SET_COOKIE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use beam_accounts::{Account, AccountError, Mode, Role};
 use maud::{html, Markup, DOCTYPE};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
 
 type App = State<Arc<AppState>>;
@@ -48,7 +49,7 @@ pub fn layout(title: &str, signed: Option<&Signed>, body: Markup) -> Markup {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " · Open Beam" }
-                link rel="stylesheet" href="/static/app.css";
+                link rel="stylesheet" href=(stylesheet_href());
                 link rel="icon" href="/static/logo.svg" type="image/svg+xml";
             }
             body {
@@ -106,7 +107,18 @@ pub fn message_page(status: StatusCode, heading: &str, detail: &str) -> Response
     )
 }
 
-pub async fn not_found() -> Response {
+/// Whether an address belongs to programs, which read JSON, not pages.
+fn for_programs(path: &str) -> bool {
+    ["/api", "/odata"].iter().any(|root| {
+        path.strip_prefix(root)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+pub async fn not_found(uri: Uri) -> Response {
+    if for_programs(uri.path()) {
+        return feed::error(StatusCode::NOT_FOUND, "There is nothing at this address.");
+    }
     message_page(
         StatusCode::NOT_FOUND,
         "Page not found",
@@ -114,13 +126,43 @@ pub async fn not_found() -> Response {
     )
 }
 
+/// An address that exists, asked for in a way it does not answer: usually a
+/// form's address opened or reloaded as a page.
+pub async fn method_not_allowed(uri: Uri) -> Response {
+    if for_programs(uri.path()) {
+        return feed::error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "This address does not accept that method.",
+        );
+    }
+    message_page(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "This page cannot be opened directly",
+        "It only receives a form. Go back and send the form again.",
+    )
+}
+
+const STYLESHEET: &str = include_str!("../static/app.css");
+
+/// The stylesheet's address, which changes with its content: browsers keep
+/// each version for good, and an upgraded server is never shown in the old
+/// one's styles.
+pub fn stylesheet_href() -> &'static str {
+    static HREF: LazyLock<String> = LazyLock::new(|| {
+        let digest = Sha256::digest(STYLESHEET);
+        let version: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        format!("/static/app.css?v={version}")
+    });
+    &HREF
+}
+
 pub async fn stylesheet() -> Response {
     (
         [
             (CONTENT_TYPE, "text/css; charset=utf-8"),
-            (CACHE_CONTROL, "public, max-age=3600"),
+            (CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
-        include_str!("../static/app.css"),
+        STYLESHEET,
     )
         .into_response()
 }
@@ -878,9 +920,9 @@ pub async fn accounts(State(state): App, Query(query): Query<HashMap<String, Str
                     } }
                 button type="submit" { "Add account" }
             }
-            p.hint { "Give the person their username and temporary password privately, and ask them to change it under My account." }
+            p.hint { "Give the person their username and temporary password privately, and ask them to change it in Settings." }
         }
-        div.tablewrap {
+        div.tablewrap tabindex="0" role="region" aria-label="Accounts" {
             table.accounts {
                 thead { tr { th { "Username" } th { "Role" } th { "Status" } th { "Last sign-in (UTC)" } th { "Reset password" } } }
                 tbody {

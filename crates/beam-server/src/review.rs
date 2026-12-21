@@ -255,7 +255,7 @@ pub async fn review(
         }
         section {
             h2.section { @if preview.rows.len() == 1 { "The first row" } @else { "First " (preview.rows.len()) " rows" } }
-            div.tablewrap {
+            div.tablewrap tabindex="0" role="region" aria-label="First rows of the file" {
                 table {
                     thead { tr { @for column in &preview.columns { th { (column.name) } } } }
                     tbody {

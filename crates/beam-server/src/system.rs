@@ -172,7 +172,7 @@ pub async fn page_route(State(state): App, headers: HeaderMap) -> Response {
             @if stats.slow.is_empty() {
                 p.empty { "None yet." }
             } @else {
-                div.tablewrap {
+                div.tablewrap tabindex="0" role="region" aria-label="Slowest statements" {
                     table {
                         thead { tr { th.num { "Time" } th { "Result" } th { "Statement" } } }
                         tbody {

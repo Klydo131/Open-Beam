@@ -694,7 +694,9 @@ async fn dataset_pages_show_sort_filter_and_page_through_rows() {
     let dated = view("/datasets/sales?column=sold_on&op=ge&value=2024-03-01").await;
     assert!(dated.body.contains("Rows 1–2 of 2"));
     let quoted = view("/datasets/sales?column=region&op=eq&value=x%27%3B+DROP+VIEW+sales%3B+--").await;
-    assert!(quoted.body.contains("No rows match."));
+    assert!(quoted.body.contains("No rows match this filter."));
+    // The way back drops the filter and stays on this dataset.
+    assert!(quoted.body.contains("Show all rows</a>"), "{}", quoted.body);
     assert!(view("/datasets/sales").await.body.contains("Rows 1–4 of 4"));
 
     assert!(view("/datasets/sales?column=amount&op=gt&value=lots")
@@ -722,7 +724,11 @@ async fn dataset_pages_show_sort_filter_and_page_through_rows() {
     assert!(last
         .body
         .contains("href=\"/datasets/many?sort=id&amp;dir=asc&amp;page=2\""));
-    assert!(view("/datasets/many?page=99").await.body.contains("No rows match."));
+    // Past the end the rows exist, just not here, and "Previous" would lead to
+    // another empty page.
+    let past = view("/datasets/many?page=99").await.body;
+    assert!(past.contains("There are no rows on page 99.") && past.contains("Go to the first page</a>"));
+    assert!(!past.contains(">Previous</a>"));
 
     assert_eq!(view("/datasets/nope").await.status, StatusCode::NOT_FOUND);
 }
@@ -800,7 +806,8 @@ async fn charts_summarise_a_dataset_as_a_drawing_and_a_table() {
     let crowded = view("/datasets/many/chart?group=label").await;
     assert!(
         crowded.body.contains("Showing the first 24 groups")
-            && crowded.body.matches("<rect class=\"bar\"").count() == 24
+            // Drawn twice, for wide and narrow screens; one is shown at a time.
+            && crowded.body.matches("<rect class=\"bar\"").count() == 2 * 24
     );
     let ordered = view("/datasets/many/chart?group=id&agg=sum&measure=id").await;
     assert!(
@@ -824,7 +831,19 @@ async fn pages_are_locked_down_and_assets_are_served() {
     assert_eq!(login.headers["cache-control"], "no-store");
     assert!(!login.body.contains("<script"));
 
-    let css = get(&site, "/static/app.css", None).await;
+    // Kept for good by browsers, so its address must name its content.
+    let href = login
+        .body
+        .split('"')
+        .find(|part| part.starts_with("/static/app.css?v="))
+        .expect("a versioned stylesheet address");
+    let css = get(&site, href, None).await;
+    assert!(css.headers["cache-control"].to_str().unwrap().contains("immutable"));
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&css.body);
+    assert!(
+        href.ends_with(&format!("{:02x}{:02x}", digest[6], digest[7])),
+        "{href} is not the version of what it serves"
+    );
     assert_eq!(
         (css.status, css.headers[CONTENT_TYPE].to_str().unwrap()),
         (StatusCode::OK, "text/css; charset=utf-8")
@@ -833,6 +852,100 @@ async fn pages_are_locked_down_and_assets_are_served() {
     assert!(logo.body.contains("<svg") && logo.headers["cache-control"].to_str().unwrap().contains("max-age"));
     assert_eq!(get(&site, "/healthz", None).await.body, "ok");
     assert_eq!(get(&site, "/nothing/here", None).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn wrong_addresses_and_methods_answer_people_with_pages_and_programs_with_json() {
+    let site = site(false, 100);
+    for (uri, status) in [
+        ("/api/v1/nothing", StatusCode::NOT_FOUND),
+        ("/odata/a/b/c", StatusCode::NOT_FOUND),
+        ("/nothing", StatusCode::NOT_FOUND),
+        // Only looks like the API's address.
+        ("/apiary", StatusCode::NOT_FOUND),
+        ("/account/tokens", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let reply = get(&site, uri, None).await;
+        assert_eq!(reply.status, status, "{uri}");
+        if uri.starts_with("/api/") || uri.starts_with("/odata/") {
+            assert!(reply.json()["error"]["message"].is_string(), "{uri}");
+        } else {
+            assert!(reply.body.contains("Back to Open Beam"), "{uri}: {}", reply.body);
+        }
+    }
+    assert_eq!(get(&site, "/account/tokens", None).await.headers["allow"], "POST");
+    let signed = Call {
+        basic: Some(("bob", USER_PASSWORD)),
+        ..Call::default()
+    };
+    let refused = call(&site, "DELETE", "/api/v1/datasets", signed).await;
+    assert_eq!(refused.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(refused.json()["error"]["code"], "MethodNotAllowed");
+}
+
+#[tokio::test]
+async fn data_is_compressed_when_asked_and_pages_with_form_tokens_never_are() {
+    use std::io::Read;
+    let site = site(false, 100);
+    let (cookie, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("bob:{USER_PASSWORD}"));
+    let ask = |uri: &str, gzip: bool| {
+        let mut request = Request::get(uri)
+            .header(HOST, "beam.test")
+            .header(AUTHORIZATION, format!("Basic {encoded}"))
+            .header(COOKIE, cookie.clone());
+        if gzip {
+            request = request.header("accept-encoding", "gzip, deflate");
+        }
+        site.app.clone().oneshot(request.body(Body::empty()).unwrap())
+    };
+    for uri in ["/api/v1/openapi.json", "/odata/many"] {
+        let plain = ask(uri, false).await.unwrap();
+        assert!(!plain.headers().contains_key("content-encoding"), "{uri}");
+        let plain = plain.into_body().collect().await.unwrap().to_bytes();
+        let packed = ask(uri, true).await.unwrap();
+        assert_eq!(packed.headers()["content-encoding"], "gzip", "{uri}");
+        let packed = packed.into_body().collect().await.unwrap().to_bytes();
+        assert!(packed.len() < plain.len(), "{uri}");
+        let mut text = Vec::new();
+        flate2::read::GzDecoder::new(&packed[..])
+            .read_to_end(&mut text)
+            .unwrap();
+        assert_eq!(text, plain, "{uri}");
+    }
+    let page = ask("/account", true).await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(!page.headers().contains_key("content-encoding"));
+}
+
+/// Safari does not let the keyboard reach a box that scrolls unless it is
+/// marked, and a marked box needs a name.
+#[tokio::test]
+async fn every_scrolling_table_is_reachable_by_keyboard_and_named() {
+    let site = site(false, 100);
+    let (ada, _) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let mut seen = 0;
+    for uri in [
+        "/datasets/sales",
+        "/datasets/sales/chart",
+        "/datasets/sales/pivot",
+        "/datasets/sales/about",
+        "/developers",
+        "/admin/accounts",
+    ] {
+        let page = get(&site, uri, Some(&ada)).await.body;
+        for tag in page
+            .split('<')
+            .filter(|t| t.starts_with("div class=\"tablewrap") || t.starts_with("div class=\"chartwrap"))
+        {
+            seen += 1;
+            assert!(
+                tag.contains("tabindex=\"0\" role=\"region\" aria-label=\""),
+                "{uri}: <{tag}"
+            );
+        }
+    }
+    assert!(seen >= 6, "only {seen} scrolling boxes were looked at");
 }
 
 // -------------------------------------------------------------------- feed

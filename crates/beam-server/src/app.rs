@@ -16,6 +16,7 @@ use axum::Router;
 use beam_accounts::Store;
 use beam_engine::Engine;
 use std::sync::Arc;
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 /// The figures of a dataset's profile, as the profile query returns them.
 /// Profile figures as the engine wrote them, so totals of large or exact
@@ -188,6 +189,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/watches", get(api::watches_route))
         .route("/mcp", get(mcp::get).post(mcp::post))
         .route("/metrics", get(system::metrics_route))
+        // Data for programs shrinks several times over. Pages are left alone:
+        // they carry the form token, and compressing a secret beside text a
+        // visitor's address can choose lets its size give the secret away.
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
         .layer(middleware::from_fn(api::record_reads))
         .layer(middleware::from_fn_with_state(state.clone(), auth::feed_guard));
 
@@ -256,6 +261,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/robots.txt", get(robots))
         .route("/.well-known/security.txt", get(security_txt))
         .fallback(web::not_found)
+        .method_not_allowed_fallback(web::method_not_allowed)
         .layer(middleware::from_fn(crate::net::request_time_limit))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state)
@@ -334,7 +340,7 @@ async fn guarded(state: Arc<AppState>, request: Request, next: Next) -> Response
     headers.insert(
         "permissions-policy",
         HeaderValue::from_static(
-            "accelerometer=(), bluetooth=(), browsing-topics=(), camera=(), display-capture=(), \
+            "accelerometer=(), browsing-topics=(), camera=(), display-capture=(), \
              geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), \
              payment=(), serial=(), usb=()",
         ),

@@ -118,7 +118,7 @@ pub async fn deck(State(state): App, Path(name): Path<String>, headers: HeaderMa
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (set.name) " · Present · Open Beam" }
-                link rel="stylesheet" href="/static/app.css";
+                link rel="stylesheet" href=(crate::web::stylesheet_href());
                 link rel="icon" href="/static/logo.svg" type="image/svg+xml";
             }
             body.presenting {
@@ -190,7 +190,7 @@ pub async fn deck(State(state): App, Path(name): Path<String>, headers: HeaderMa
 /// Previous, next and leave, on every slide; hidden when printed.
 fn controls(base: &str, number: usize, total: usize) -> Markup {
     html! {
-        nav.slide-nav aria-label="Slides" {
+        nav.slide-nav aria-label={ "Slide " (number) } {
             a href={ (base) "/about" } { "Leave" }
             span.slide-count { (number) " / " (total) }
             @if number > 1 { a href={ "#slide-" (number - 1) } { "Previous" } }

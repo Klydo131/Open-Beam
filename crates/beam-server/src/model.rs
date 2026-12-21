@@ -1208,7 +1208,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     (crate::learn::spot("words", "these are the other names people use; search and assistants accept them too."))
                     p.hint { "Each object is a kind of thing. Its dataset holds one row per thing, told apart by its key. “Also called” lists the other names people use." }
                     (crate::learn::spot("objects", "open Example rows under an object to see real ones."))
-                    div.tablewrap { table {
+                    div.tablewrap tabindex="0" role="region" aria-label="Objects" { table {
                         thead { tr { th { "Object" } th { "Also called" } th { "Dataset and key" } th { "Check" } } }
                         tbody {
                             @for (index, object) in model.objects.iter().enumerate() {
@@ -1228,7 +1228,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     section.panel {
                         h2 { "Metrics" }
                         (crate::learn::spot("metrics", "each number has one definition, worked out the same way for everyone."))
-                        div.tablewrap { table {
+                        div.tablewrap tabindex="0" role="region" aria-label="Metrics" { table {
                             thead { tr { th { "Metric" } th { "Definition" } th.num { "Current value" } } }
                             tbody {
                                 @for (index, metric) in model.metrics.iter().enumerate() {
@@ -1247,7 +1247,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     section.panel {
                         h2 { "Rules" }
                         @if model.metrics.is_empty() { (crate::learn::spot("metrics", "the check says how many rows break each rule; open them before relying on the data.")) }
-                        div.tablewrap { table {
+                        div.tablewrap tabindex="0" role="region" aria-label="Rules" { table {
                             thead { tr { th { "Rule" } th { "Meaning" } th { "Check" } } }
                             tbody {
                                 @for (index, rule) in model.rules.iter().enumerate() {
@@ -1267,7 +1267,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                     h2 { "Links" }
                     @if model.links.is_empty() { p.empty { "No links declared." } } @else {
                         (crate::learn::spot("links", "read both sentences: they say how many, each way."))
-                        div.tablewrap { table {
+                        div.tablewrap tabindex="0" role="region" aria-label="Links" { table {
                             thead { tr { th { "Link" } th { "Meaning" } th { "Joined dataset" } th { "Check" } } }
                             tbody {
                                 @for (index, link) in model.links.iter().enumerate() {

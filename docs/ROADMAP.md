@@ -47,7 +47,6 @@ Milestones are ordered. Each one should leave the project usable on its own.
 - [ ] PostgreSQL and SQLite as dataset sources
 - [ ] Excel workbooks (`.xlsx`) as dataset sources
 - [ ] Reload datasets without restarting
-- [ ] Pre-built binaries for Windows, macOS and Linux
 - [ ] Built-in TLS
 
 ## 0.5 — Dashboards and automation
@@ -56,7 +55,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
 - [ ] Dashboards built from panels
 - [ ] Saved views
 - [ ] Scheduled refresh and other automation
-- [ ] Export to CSV and Excel
+- [x] Export to CSV and Excel
 
 ## 0.6 — PostgreSQL wire protocol
 
@@ -71,7 +70,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
 ## 0.7 — Platform
 
 - [ ] Review and sign-off workflow for reported figures
-- [ ] Audit log of account and data-access events
+- [x] Audit log of account and data-access events
 - [x] Read-only access for AI assistants over MCP
 - [x] Descriptions of datasets and columns, verified questions, and hourly watches
 - [ ] Notifications when a watch raises an alert

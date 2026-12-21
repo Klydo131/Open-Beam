@@ -128,6 +128,28 @@ pub(crate) fn bar_chart(points: &[(String, f64)], title: &str) -> Markup {
     }
 }
 
+/// The same bars for a phone, where the wide drawing would shrink until its
+/// words cannot be read: each group's name and value stand above its bar.
+fn narrow_bar_chart(points: &[(String, f64)], title: &str) -> Markup {
+    const WIDTH: f64 = 330.0;
+    const ROW: f64 = 42.0;
+    let low = points.iter().map(|p| p.1).fold(0.0, f64::min);
+    let high = points.iter().map(|p| p.1).fold(0.0, f64::max);
+    let span = if high > low { high - low } else { 1.0 };
+    let x = |value: f64| WIDTH * (value - low) / span;
+    html! {
+        svg.chart viewBox={ "0 0 330 " (coordinate(points.len() as f64 * ROW)) } role="img" aria-label=(title) {
+            @for (index, (label, value)) in points.iter().enumerate() {
+                @let top = index as f64 * ROW;
+                @let (from, to) = (x(0.0).min(x(*value)), x(0.0).max(x(*value)));
+                text.label x="0" y=(coordinate(top + 14.0)) { (shorten(label, 28)) }
+                text.value x="330" y=(coordinate(top + 14.0)) text-anchor="end" { (format_number(*value)) }
+                rect.bar x=(coordinate(from.min(WIDTH - 1.0))) y=(coordinate(top + 20.0)) width=(coordinate((to - from).max(1.0))) height="14" rx="3" {}
+            }
+        }
+    }
+}
+
 /// Rounds an axis outward to tidy numbers. Returns `(low, high, step)`.
 fn tidy_axis(min: f64, max: f64) -> (f64, f64, f64) {
     let (min, max) = if max > min { (min, max) } else { (min - 1.0, max + 1.0) };
@@ -425,12 +447,17 @@ pub async fn chart(
         } @else {
             section.panel {
                 h2 { (title) }
-                @if as_line { (line_chart(&points, &title)) } @else { (bar_chart(&points, &title)) }
+                @if as_line {
+                    div.chartwrap tabindex="0" role="region" aria-label="Chart" { (line_chart(&points, &title)) }
+                } @else {
+                    div.wide-only { (bar_chart(&points, &title)) }
+                    div.narrow-only { (narrow_bar_chart(&points, &title)) }
+                }
                 @if truncated {
                     p.hint { "Showing the first " (limit) " groups. Filter the data or group dates by a longer period to see the rest." }
                 }
             }
-            div.tablewrap {
+            div.tablewrap tabindex="0" role="region" aria-label="Values in the chart" {
                 table {
                     thead { tr { th { (by) } th.num { (what) } @if show != Show::Value { th.num { (shown_as) } } } }
                     tbody { @for ((label, value), (_, raw)) in points.iter().zip(&raw) {
@@ -485,6 +512,24 @@ mod tests {
         }
         assert_eq!(shorten("short", 28), "short");
         assert_eq!(shorten("a label that is much too long to fit", 12), "a label tha…");
+    }
+
+    #[test]
+    fn narrow_bars_keep_their_proportions_and_stay_inside_the_drawing() {
+        let points = [("up", 4.0), ("half", 2.0), ("none", 0.0), ("down", -4.0)].map(|(l, v)| (l.to_string(), v));
+        let svg = narrow_bar_chart(&points, "t").into_string();
+        let read = |name: &str| -> Vec<f64> {
+            svg.split("<rect")
+                .skip(1)
+                .map(|bar| bar.split(&format!(" {name}=\"")).nth(1).unwrap())
+                .map(|rest| rest.split('"').next().unwrap().parse().unwrap())
+                .collect()
+        };
+        assert_eq!(read("width"), [165.0, 82.5, 1.0, 165.0]);
+        assert_eq!(read("x"), [165.0, 165.0, 165.0, 0.0]);
+        // All at the right edge: the sliver for zero must not fall outside.
+        let below = narrow_bar_chart(&[("a".into(), -3.0), ("b".into(), 0.0)], "t").into_string();
+        assert!(below.contains(r#"x="329.0""#), "{below}");
     }
 
     #[test]

@@ -589,7 +589,7 @@ fn plan_page(
                 @if !numbers.is_empty() {
                     h3 { "The numbers, before and after" }
                     p.hint { "Worked out on the data now. Everyone and every AI assistant using these names will get the new numbers." }
-                    div.tablewrap { table {
+                    div.tablewrap tabindex="0" role="region" aria-label="Changes to figures" { table {
                         thead { tr { th { "What" } th { "Now" } th { "After applying" } } }
                         tbody { @for n in numbers {
                             tr {

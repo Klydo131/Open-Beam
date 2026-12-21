@@ -26,7 +26,7 @@ fn snippet(id: &str, title: &str, what: &str, code: &str) -> Markup {
         section.panel.snippet id=(id) {
             h2 { (title) }
             p { (what) }
-            pre { code { (code) } }
+            pre tabindex="0" { code { (code) } }
         }
     }
 }
@@ -127,7 +127,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         } }
         section.panel {
             h2 { "Which way in" }
-            div.tablewrap { table {
+            div.tablewrap tabindex="0" role="region" aria-label="Ways to connect" { table {
                 thead { tr { th { "To" } th { "Use" } th { "Where" } } }
                 tbody {
                     tr { td { "Fetch rows or totals from any language" } td { "REST API (JSON or Parquet)" } td { a href="#curl" { "curl" } ", " a href="#python" { "Python" } ", " a href="#r" { "R" } ", " a href="#javascript" { "JavaScript" } } }

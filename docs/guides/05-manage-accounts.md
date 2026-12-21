@@ -21,7 +21,7 @@ roles:
 
 ## Change your own password
 
-1. Select **My account**.
+1. Select **Settings**.
 2. Enter your current password, then the new one twice.
 3. Select **Change password**.
 

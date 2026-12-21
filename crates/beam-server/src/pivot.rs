@@ -447,7 +447,7 @@ pub async fn pivot(
                         "Totals always cover every row; filter the data to see the rest."
                     }
                 }
-                div.tablewrap { table.pivot {
+                div.tablewrap tabindex="0" role="region" aria-label="Pivot table" { table.pivot {
                     thead { tr {
                         th scope="col" { (named(rows_by)) " \u{2193} / " (named(columns_by)) " \u{2192}" }
                         @for col in &column_labels { th.num scope="col" class=[col.is_none().then_some("blank")] { (shown(col)) } }
