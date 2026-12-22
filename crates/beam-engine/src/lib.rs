@@ -683,8 +683,29 @@ impl Engine {
         })
     }
 
-    /// Removes a dataset added with [`Engine::add_upload`]. The file is left
-    /// for the caller to delete.
+    /// `from` with columns looked up in `to` (see [`Engine::add_lookup`]), as
+    /// a Parquet file.
+    pub fn lookup_to_parquet(
+        &self,
+        from: &Dataset,
+        column: &str,
+        to: &Dataset,
+        key: &str,
+        prefix: &str,
+    ) -> Result<Vec<u8>, EngineError> {
+        let sql = lookup_sql(from, column, to, key, prefix).map_err(|reason| EngineError::InvalidQuery {
+            dataset: from.name.clone(),
+            reason,
+        })?;
+        self.query_to_parquet(&sql, &[])
+    }
+
+    /// The rows of `first`, then those of `second`, as a Parquet file. See
+    /// [`stacked`] for the columns.
+    pub fn stack_to_parquet(&self, first: &Dataset, second: &Dataset) -> Result<Vec<u8>, EngineError> {
+        self.query_to_parquet(&stack_sql(first, second), &[])
+    }
+
     /// Adds `name`: every row of `from`, with the columns of the one `to`
     /// row whose `key` equals its `column`, named `{prefix}_{column}`. Rows
     /// keep `from`'s order and are never multiplied: when a key repeats in
@@ -709,64 +730,10 @@ impl Engine {
         if !is_identifier(name) || taken || from == to {
             return Err(EngineError::InvalidName(name.to_string()));
         }
-        let own: Vec<String> = from_set
-            .columns
-            .iter()
-            .filter(|c| c.name != ROW_KEY)
-            .map(|c| format!("f.{}", quote_ident(&c.name)))
-            .collect();
-        let looked_up: Vec<&Column> = to_set.columns.iter().filter(|c| c.name != ROW_KEY).collect();
-        // A looked-up name that is already one of `from`'s columns would be
-        // renamed out of sight; refuse it instead.
-        if let Some(clash) = looked_up.iter().find_map(|c| {
-            let wanted = format!("{prefix}_{}", c.name);
-            from_set
-                .columns
-                .iter()
-                .any(|own| own.name.eq_ignore_ascii_case(&wanted))
-                .then_some(wanted)
-        }) {
-            return Err(EngineError::InvalidQuery {
-                dataset: name.to_string(),
-                reason: format!("{from} already has a column named {clash}"),
-            });
-        }
-        let picked = looked_up
-            .iter()
-            .map(|c| {
-                format!(
-                    "t.{} AS {}",
-                    quote_ident(&c.name),
-                    quote_ident(&format!("{prefix}_{}", c.name))
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        // A repeated key resolves to its first row in the file when the
-        // order is known, else to the same row by its values.
-        let tie_break = if to_set.columns.iter().any(|c| c.name == ROW_KEY) {
-            quote_ident(ROW_KEY)
-        } else {
-            looked_up
-                .iter()
-                .map(|c| quote_ident(&c.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        // Rows keep `from`'s order: its row number, or its key.
-        let order = if from_set.columns.iter().any(|c| c.name == ROW_KEY) {
-            format!(" ORDER BY f.{}", quote_ident(ROW_KEY))
-        } else {
-            format!(" ORDER BY f.{}", quote_ident(&from_set.key))
-        };
-        let (k, c) = (quote_ident(key), quote_ident(column));
-        let sql = format!(
-            "SELECT {own}, {picked} FROM {from} f \
-             LEFT JOIN (SELECT DISTINCT ON ({k}) * FROM {to} ORDER BY {tie_break}) t ON f.{c} = t.{k}{order}",
-            own = own.join(", "),
-            from = quote_ident(from),
-            to = quote_ident(to),
-        );
+        let sql = lookup_sql(&from_set, column, &to_set, key, prefix).map_err(|reason| EngineError::InvalidQuery {
+            dataset: name.to_string(),
+            reason,
+        })?;
         let spec = DatasetSpec {
             name: name.to_string(),
             source: Source::Query(sql.clone()),
@@ -809,6 +776,8 @@ impl Engine {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Removes a dataset added with [`Engine::add_upload`]. The file is left
+    /// for the caller to delete.
     pub fn remove(&self, name: &str) -> Result<(), EngineError> {
         let mut datasets = self.datasets.write().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -1437,6 +1406,147 @@ fn positioned_source(conn: &Connection, base: &str, cleaning: Cleaning) -> Resul
     Ok(format!(
         "(SELECT * FROM (SELECT *, row_number() OVER () AS {position} FROM {base}) AS numbered{filter}{qualify}) AS positioned"
     ))
+}
+
+/// The `SELECT` behind [`Engine::add_lookup`], or why there cannot be one.
+fn lookup_sql(from_set: &Dataset, column: &str, to_set: &Dataset, key: &str, prefix: &str) -> Result<String, String> {
+    let own: Vec<String> = from_set
+        .columns
+        .iter()
+        .filter(|c| c.name != ROW_KEY)
+        .map(|c| format!("f.{}", quote_ident(&c.name)))
+        .collect();
+    let looked_up: Vec<&Column> = to_set.columns.iter().filter(|c| c.name != ROW_KEY).collect();
+    // A looked-up name that is already one of `from`'s columns would be
+    // renamed out of sight; refuse it instead.
+    if let Some(clash) = looked_up.iter().find_map(|c| {
+        let wanted = format!("{prefix}_{}", c.name);
+        from_set
+            .columns
+            .iter()
+            .any(|own| own.name.eq_ignore_ascii_case(&wanted))
+            .then_some(wanted)
+    }) {
+        return Err(format!("{} already has a column named {clash}", from_set.name));
+    }
+    let picked = looked_up
+        .iter()
+        .map(|c| {
+            format!(
+                "t.{} AS {}",
+                quote_ident(&c.name),
+                quote_ident(&format!("{prefix}_{}", c.name))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    // A repeated key resolves to its first row in the file when the
+    // order is known, else to the same row by its values.
+    let tie_break = if to_set.columns.iter().any(|c| c.name == ROW_KEY) {
+        quote_ident(ROW_KEY)
+    } else {
+        looked_up
+            .iter()
+            .map(|c| quote_ident(&c.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // Rows keep `from`'s order: its row number, or its key.
+    let order = if from_set.columns.iter().any(|c| c.name == ROW_KEY) {
+        format!(" ORDER BY f.{}", quote_ident(ROW_KEY))
+    } else {
+        format!(" ORDER BY f.{}", quote_ident(&from_set.key))
+    };
+    let (k, c) = (quote_ident(key), quote_ident(column));
+    Ok(format!(
+        "SELECT {own}, {picked} FROM {from} f \
+         LEFT JOIN (SELECT DISTINCT ON ({k}) * FROM {to} ORDER BY {tie_break}) t ON f.{c} = t.{k}{order}",
+        own = own.join(", "),
+        from = quote_ident(&from_set.name),
+        to = quote_ident(&to_set.name),
+    ))
+}
+
+/// A column of two datasets stacked by column name; `None` where a dataset
+/// does not have it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stacked {
+    pub name: String,
+    pub first: Option<Column>,
+    pub second: Option<Column>,
+}
+
+impl Stacked {
+    /// Whether the two hold different kinds of value, such as numbers and
+    /// text, so that only text can hold both.
+    pub fn as_text(&self) -> bool {
+        use ColumnType::*;
+        let kind = |ty: ColumnType| match ty {
+            Int32 | Int64 | Float64 | Decimal { .. } => 0,
+            Date | Timestamp => 1,
+            Text => 2,
+            Boolean => 3,
+        };
+        matches!((&self.first, &self.second), (Some(a), Some(b)) if kind(a.ty) != kind(b.ty))
+    }
+}
+
+/// The columns of `first`, then those only `second` has. Names match
+/// without regard to case, as everywhere.
+pub fn stacked(first: &Dataset, second: &Dataset) -> Vec<Stacked> {
+    let own = |d: &Dataset| -> Vec<Column> { d.columns.iter().filter(|c| c.name != ROW_KEY).cloned().collect() };
+    let mut rest = own(second);
+    let mut out: Vec<Stacked> = own(first)
+        .into_iter()
+        .map(|c| Stacked {
+            name: c.name.clone(),
+            second: rest
+                .iter()
+                .position(|s| s.name.eq_ignore_ascii_case(&c.name))
+                .map(|at| rest.remove(at)),
+            first: Some(c),
+        })
+        .collect();
+    out.extend(rest.into_iter().map(|c| Stacked {
+        name: c.name.clone(),
+        first: None,
+        second: Some(c),
+    }));
+    out
+}
+
+/// Every row of `first`, then every row of `second`, each in its own order.
+fn stack_sql(first: &Dataset, second: &Dataset) -> String {
+    let columns = stacked(first, second);
+    let half = |set: &Dataset, own: fn(&Stacked) -> &Option<Column>| {
+        let order = if set.columns.iter().any(|c| c.name == ROW_KEY) {
+            ROW_KEY
+        } else {
+            &set.key
+        };
+        let picked: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                let value = match own(c) {
+                    None => "NULL".to_string(),
+                    Some(column) if c.as_text() => format!("CAST({} AS VARCHAR)", quote_ident(&column.name)),
+                    Some(column) => quote_ident(&column.name),
+                };
+                format!("{value} AS {}", quote_ident(&c.name))
+            })
+            .collect();
+        format!(
+            "SELECT * FROM (SELECT {} FROM {} ORDER BY {})",
+            picked.join(", "),
+            quote_ident(&set.name),
+            quote_ident(order)
+        )
+    };
+    format!(
+        "{} UNION ALL {}",
+        half(first, |c| &c.first),
+        half(second, |c| &c.second)
+    )
 }
 
 fn create_view(conn: &Connection, spec: &DatasetSpec, source: &str) -> Result<Dataset, EngineError> {

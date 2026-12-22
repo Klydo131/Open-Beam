@@ -663,6 +663,297 @@ async fn changing_your_own_password() {
 
 // ------------------------------------------------------------------- pages
 
+const ORDERS: &[u8] = b"order_no,member,amount\n1,7,10\n2,8,20\n3,7,30\n4,99,40\n5,,50\n";
+const MEMBERS: &[u8] = b"member,name\n7,Ann\n8,<b>Bo</b>\n8,Bob\n9,Cy\n";
+
+/// Combines, saves the draft as `name` and returns the review page.
+async fn combined(site: &Site, cookie: &str, csrf: &str, fields: &[(&str, &str)], name: &str) -> Reply {
+    let made = submit(site, cookie, csrf, "/data/combine", fields).await;
+    assert_eq!(made.status, StatusCode::SEE_OTHER, "{}", made.body);
+    let draft = made.location().to_string();
+    let review = get(site, &draft, Some(cookie)).await;
+    let saved = submit(site, cookie, csrf, &format!("{draft}/save"), &[("name", name)]).await;
+    assert_eq!(saved.location(), format!("/datasets/{name}"));
+    review
+}
+
+#[tokio::test]
+async fn columns_can_be_looked_up_from_another_dataset_after_seeing_what_would_happen() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(&site, &bob, &csrf, "o.csv", ORDERS, "orders").await;
+    upload(&site, &bob, &csrf, "m.csv", MEMBERS, "members").await;
+
+    // The columns of the same name are offered first.
+    let step = get(
+        &site,
+        "/data/combine?how=lookup&first=orders&second=members",
+        Some(&bob),
+    )
+    .await;
+    assert_eq!(
+        step.body.matches("<option value=\"member\" selected>").count(),
+        2,
+        "{}",
+        step.body
+    );
+    assert!(!step.body.contains("What would happen"));
+
+    let choices = [
+        ("how", "lookup"),
+        ("first", "orders"),
+        ("second", "members"),
+        ("column", "member"),
+        ("key", "member"),
+    ];
+    let address = "/data/combine?how=lookup&first=orders&second=members&column=member&key=member";
+    let page = get(&site, address, Some(&bob)).await.body;
+    for (figure, words) in [
+        ("5", "rows in orders, all kept"),
+        ("3", "find a match in members"),
+        ("1", "have no match"),
+        ("1", "have nothing in member"),
+    ] {
+        assert!(
+            page.contains(&format!("<strong>{figure}</strong><span>{words}")),
+            "{words}: {page}"
+        );
+    }
+    // A value that stands for several rows is named, with the rows behind it.
+    assert!(page.contains("1 value stands"), "{page}");
+    assert!(
+        page.contains("/datasets/members?column=member&amp;op=eq&amp;value=8\">8</a>, 2 rows"),
+        "{page}"
+    );
+    assert_eq!(
+        site.state.accounts.drafts_of(account_id(&site, "bob")).unwrap().len(),
+        0,
+        "looking makes nothing"
+    );
+
+    let review = combined(&site, &bob, &csrf, &choices, "orders_named").await;
+    assert!(review.body.contains("value=\"orders_with_members\""), "{}", review.body);
+    let table = get(&site, "/datasets/orders_named/export.csv", Some(&bob)).await;
+    let lines: Vec<&str> = table.body.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(
+        lines[0].trim_start_matches("_row,"),
+        "order_no,member,amount,members_member,members_name"
+    );
+    let rows: Vec<&str> = lines[1..].iter().map(|l| l.split_once(',').unwrap().1).collect();
+    assert_eq!(
+        rows,
+        [
+            "1,7,10,7,Ann",
+            "2,8,20,8,<b>Bo</b>",
+            "3,7,30,7,Ann",
+            "4,99,40,,",
+            "5,,50,,"
+        ],
+        "{}",
+        table.body
+    );
+    let about = get(&site, "/datasets/orders_named/about", Some(&bob)).await.body;
+    assert!(
+        about.contains("Every row of orders, with the columns of members where member equals its member. A copy: it does not change when they do. Made on 20"),
+        "{about}"
+    );
+}
+
+#[tokio::test]
+async fn rows_can_be_stacked_with_their_columns_lined_up_and_repeats_found() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(
+        &site,
+        &bob,
+        &csrf,
+        "j.csv",
+        b"id,Amount,code,on\n1,10,5,2025-01-02\n2,20,6,2025-01-03\n",
+        "january",
+    )
+    .await;
+    upload(
+        &site,
+        &bob,
+        &csrf,
+        "f.csv",
+        b"id,amount,code,note\n2,2.5,x9,late\n3,30,7,\n",
+        "february",
+    )
+    .await;
+    let choices = [("how", "stack"), ("first", "january"), ("second", "february")];
+    let page = get(
+        &site,
+        "/data/combine?how=stack&first=january&second=february",
+        Some(&bob),
+    )
+    .await
+    .body;
+    for words in [
+        "go together: <strong>id, Amount, code</strong>",
+        "Only in january: <strong>on</strong>",
+        "Only in february: <strong>note</strong>",
+        "Different kinds of value: <strong>code</strong>",
+    ] {
+        assert!(page.contains(words), "{words}: {page}");
+    }
+    let review = combined(&site, &bob, &csrf, &choices, "both").await;
+    assert!(review.body.contains("value=\"january_and_february\""));
+    let columns = get(&site, "/datasets/both/export.csv", Some(&bob)).await.body;
+    let lines: Vec<&str> = columns.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert!(lines[0].ends_with("id,Amount,code,on,note"), "{columns}");
+    assert!(
+        lines[1].ends_with("10.0,5,2025-01-02,") && lines[3].ends_with("2.5,x9,,late"),
+        "{columns}"
+    );
+
+    // The same rows reported twice are counted on the review page.
+    let bytes = b"id,Amount,code,on\n2,20,6,2025-01-03\n4,40,8,2025-01-09\n";
+    upload(&site, &bob, &csrf, "again.csv", bytes, "again").await;
+    let review = combined(
+        &site,
+        &bob,
+        &csrf,
+        &[("how", "stack"), ("first", "january"), ("second", "again")],
+        "x",
+    )
+    .await;
+    assert!(review.body.contains("1 row repeats"), "{}", review.body);
+}
+
+#[tokio::test]
+async fn combining_reads_only_what_a_person_may_read_and_the_copy_is_theirs_alone() {
+    let site = site(false, 100);
+    let (ada, ada_csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(&site, &ada, &ada_csrf, "o.csv", ORDERS, "secret_orders").await;
+    let bob_id = account_id(&site, "bob");
+    let drafts = || site.state.accounts.drafts_of(bob_id).unwrap().len();
+    let page = get(&site, "/data/combine", Some(&bob)).await.body;
+    assert!(page.contains("value=\"sales\"") && !page.contains("secret_orders"));
+
+    // Someone else's dataset answers exactly as one that does not exist.
+    let mut answers = Vec::new();
+    for name in ["secret_orders", "no_such_thing"] {
+        for (first, second) in [(name, "sales"), ("sales", name)] {
+            for how in ["lookup", "stack"] {
+                let fields = [
+                    ("how", how),
+                    ("first", first),
+                    ("second", second),
+                    ("column", "order_id"),
+                    ("key", "order_id"),
+                ];
+                let refused = submit(&site, &bob, &csrf, "/data/combine", &fields).await;
+                assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+                answers.push(refused.body);
+                let looked = get(
+                    &site,
+                    &format!("/data/combine?how={how}&first={first}&second={second}"),
+                    Some(&bob),
+                )
+                .await;
+                answers.push(looked.body);
+            }
+        }
+    }
+    assert!(answers
+        .iter()
+        .all(|a| *a == answers[0] || a.contains("Choose two datasets from the lists.")));
+    assert!(answers
+        .iter()
+        .all(|a| !a.contains("What would happen") && !a.contains("secret_orders")));
+
+    // The copy is a draft only its maker sees, administrators included.
+    let fields = [
+        ("how", "lookup"),
+        ("first", "many"),
+        ("second", "sales"),
+        ("column", "id"),
+        ("key", "order_id"),
+    ];
+    let forged = submit(&site, &bob, "wrong", "/data/combine", &fields).await;
+    assert_eq!((forged.status, drafts()), (StatusCode::FORBIDDEN, 0));
+    let made = submit(&site, &bob, &csrf, "/data/combine", &fields).await;
+    assert_eq!((made.status, drafts()), (StatusCode::SEE_OTHER, 1), "{}", made.body);
+    assert_eq!(
+        get(&site, made.location(), Some(&ada)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // Nothing is left behind but the draft itself.
+    assert_eq!(upload_files(&site), 2);
+    let out = post(&site, "/data/combine", None, &fields).await;
+    assert_eq!(out.location(), "/login");
+}
+
+#[tokio::test]
+async fn a_combination_that_makes_no_sense_is_explained_and_makes_nothing() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(&site, &bob, &csrf, "c.csv", b"order_id,sales_region\n1,x\n", "clash").await;
+    for (fields, words) in [
+        (
+            vec![("how", "stack"), ("first", "sales"), ("second", "sales")],
+            "Choose two different datasets.",
+        ),
+        (
+            vec![("first", "sales"), ("second", "many")],
+            "Choose how to combine them.",
+        ),
+        (
+            vec![("how", "stack"), ("first", "sales"), ("second", "many")],
+            "no column names in common",
+        ),
+        (
+            vec![("how", "lookup"), ("first", "sales"), ("second", "many")],
+            "Choose the columns to match.",
+        ),
+        (vec![], "Choose two datasets from the lists."),
+        (
+            vec![
+                ("how", "lookup"),
+                ("first", "sales"),
+                ("second", "many"),
+                ("column", "nope"),
+                ("key", "id"),
+            ],
+            "Choose a column of sales.",
+        ),
+        (
+            vec![
+                ("how", "lookup"),
+                ("first", "sales"),
+                ("second", "many"),
+                ("column", "region"),
+                ("key", "id"),
+            ],
+            "hold different kinds of value",
+        ),
+        (
+            vec![
+                ("how", "lookup"),
+                ("first", "clash"),
+                ("second", "sales"),
+                ("column", "order_id"),
+                ("key", "order_id"),
+            ],
+            "clash already has a column named sales_region",
+        ),
+    ] {
+        let refused = submit(&site, &bob, &csrf, "/data/combine", &fields).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{fields:?}");
+        assert!(refused.body.contains(words), "{words}: {}", refused.body);
+    }
+    assert!(site
+        .state
+        .accounts
+        .drafts_of(account_id(&site, "bob"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(upload_files(&site), 1);
+}
+
 #[tokio::test]
 async fn a_view_can_be_saved_opened_and_removed_by_its_owner_only() {
     let site = site(false, 100);
@@ -1586,6 +1877,29 @@ async fn uploads_respect_the_size_limit() {
 }
 
 #[tokio::test]
+async fn a_combined_table_respects_the_size_limit() {
+    let mut site = site(false, 100);
+    site.app = Router::new();
+    let mut state = Arc::try_unwrap(site.state).ok().unwrap();
+    state.max_upload_bytes = 100;
+    let state = Arc::new(state);
+    site.app = crate::app::router(state.clone());
+    site.state = state;
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let fields = [
+        ("how", "lookup"),
+        ("first", "many"),
+        ("second", "sales"),
+        ("column", "id"),
+        ("key", "order_id"),
+    ];
+    let refused = submit(&site, &bob, &csrf, "/data/combine", &fields).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(refused.body.contains("larger than a file may be"), "{}", refused.body);
+    assert_eq!(upload_files(&site), 0);
+}
+
+#[tokio::test]
 async fn an_upload_too_slow_to_check_is_reported_as_a_timeout() {
     let site = site(false, 100);
     let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
@@ -2054,7 +2368,7 @@ async fn tidying_survives_a_restart() {
         let bob = store.create_first_admin("bob", USER_PASSWORD).unwrap();
         let _engine = Engine::open_with_uploads(&[], Some(&uploads)).unwrap();
         std::fs::write(uploads.join("0b.csv"), REPORTS).unwrap();
-        let draft = store.create_draft(bob.id, "0b.csv", "r.csv").unwrap();
+        let draft = store.create_draft(bob.id, "0b.csv", "r.csv", None).unwrap();
         let cleaning = beam_accounts::Cleaning {
             drop_empty_rows: true,
             drop_duplicate_rows: true,

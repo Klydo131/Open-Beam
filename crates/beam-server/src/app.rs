@@ -230,6 +230,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/datasets/{name}/share/{account}/remove", post(uploads::unshare))
         .route("/datasets/{name}/delete", post(uploads::delete))
         .route("/data/new", get(uploads::upload_form))
+        .route("/data/combine", get(crate::combine::form).post(crate::combine::combine))
         .route("/data/drafts/{id}", get(review::review))
         .route("/data/drafts/{id}/save", post(review::save))
         .route("/data/drafts/{id}/discard", post(review::discard))

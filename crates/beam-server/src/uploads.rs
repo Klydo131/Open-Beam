@@ -33,7 +33,7 @@ type App = State<Arc<AppState>>;
 
 /// What kind of file was sent, judged by its name and confirmed by its bytes.
 #[derive(Debug, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Csv,
     Parquet,
     Excel,
@@ -290,6 +290,10 @@ fn upload_page(signed: &Signed, state: &AppState, error: Option<&str>) -> Respon
             }
         }
         section.panel.narrow {
+            h2 { "Already added two datasets?" }
+            p { a href="/data/combine" { "Combine two datasets" } ": look up columns from one in the other, or stack their rows." }
+        }
+        section.panel.narrow {
             h2 { "What happens next" }
             ol {
                 li { "You see a preview and a check for problems such as empty or repeated rows." }
@@ -364,7 +368,7 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
     };
     let owner = signed.session.account.id;
     let worker = state.clone();
-    let stored = tokio::task::spawn_blocking(move || store_draft(&worker, owner, &file_name, kind, &bytes))
+    let stored = tokio::task::spawn_blocking(move || store_draft(&worker, owner, &file_name, kind, &bytes, None))
         .await
         .unwrap_or(Err("Could not add that file. Please try again."));
     match stored {
@@ -384,12 +388,14 @@ pub fn format_of(file: &str) -> Format {
 
 /// Stores an upload as a draft, after checking the engine can read it as a
 /// table. Returns the draft's id. Leaves nothing behind if any step fails.
-fn store_draft(
+/// `origin` says how the server made it from other datasets, if it did.
+pub fn store_draft(
     state: &AppState,
     owner: i64,
     original_name: &str,
     kind: Kind,
     bytes: &[u8],
+    origin: Option<&str>,
 ) -> Result<i64, &'static str> {
     let dir = state
         .engine
@@ -447,7 +453,7 @@ fn store_draft(
             });
         }
     }
-    match state.accounts.create_draft(owner, &file, original_name) {
+    match state.accounts.create_draft(owner, &file, original_name, origin) {
         Ok(draft) => Ok(draft.id),
         Err(e) => {
             eprintln!("draft {file} not recorded: {e}");

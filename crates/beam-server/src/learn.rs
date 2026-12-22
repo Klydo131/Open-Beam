@@ -46,6 +46,7 @@ enum Place {
     Pivot,
     About,
     AddData,
+    Combine,
     Share,
     Accounts,
     Model,
@@ -221,6 +222,19 @@ const LESSONS: &[Lesson] = &[
         audience: Audience::Everyone,
     },
     Lesson {
+        id: "combine",
+        title: "Make one table from two",
+        steps: &[
+            "Choose Add data, then Combine two datasets.",
+            "Look up columns by a matching value, or stack the rows of both.",
+            "Read what would happen, then Combine and review.",
+        ],
+        picture: &["Look up columns", "First dataset", "Second dataset", "Continue"],
+        point: 3,
+        place: Place::Combine,
+        audience: Audience::Everyone,
+    },
+    Lesson {
         id: "share",
         title: "Share a dataset with a colleague",
         steps: &[
@@ -373,6 +387,8 @@ fn try_it(
     Ok(match lesson.place {
         Place::Home => format!("/{anchor}"),
         Place::AddData => format!("/data/new{anchor}"),
+        Place::Combine if visible.len() < 2 => return Err("You need two datasets to combine."),
+        Place::Combine => format!("/data/combine{anchor}"),
         Place::Accounts => format!("/admin/accounts{anchor}"),
         Place::Model if lesson.audience == Audience::Model && modelled.is_empty() => {
             return Err("No model has been written yet; an administrator can write one.")

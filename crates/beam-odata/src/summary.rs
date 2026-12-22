@@ -488,6 +488,24 @@ pub fn plan_repeats(set: &EntitySet, keys: &[&str], filter_text: Option<&str>) -
     })
 }
 
+/// The values of `key` that appear more than once: rows of `(value, rows)`,
+/// the most repeated first, at most `limit`.
+pub fn plan_repeated_values(set: &EntitySet, key: &str, limit: usize) -> Result<Summary, QueryError> {
+    let property = set
+        .property(key)
+        .ok_or_else(|| QueryError::UnknownProperty(key.to_string()))?;
+    let k = quote_ident(&property.name);
+    Ok(Summary {
+        sql: format!(
+            "SELECT CAST({k} AS VARCHAR), CAST(count(*) AS DOUBLE) FROM {} WHERE {k} IS NOT NULL \
+             GROUP BY {k} HAVING count(*) > 1 ORDER BY count(*) DESC, {k} LIMIT {limit}",
+            set.from_sql()
+        ),
+        params: Vec::new(),
+        ordered: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -441,7 +441,7 @@ fn is_text(text: &str, max: usize) -> bool {
 }
 
 /// Integers compare with integers, decimals with decimals, and so on.
-fn same_kind(a: EdmType, b: EdmType) -> bool {
+pub fn same_kind(a: EdmType, b: EdmType) -> bool {
     use EdmType::*;
     match (a, b) {
         (Int32 | Int64, Int32 | Int64) | (Double | Decimal { .. }, Double | Decimal { .. }) => true,
@@ -768,7 +768,7 @@ async fn example_rows_of(state: &Arc<AppState>, set: &EntitySet, key: &str) -> O
     Some((plan.columns.into_iter().map(|p| p.name).collect(), rows))
 }
 
-async fn figures<const N: usize>(state: &Arc<AppState>, planned: Option<beam_odata::Summary>) -> Option<[f64; N]> {
+pub async fn figures<const N: usize>(state: &Arc<AppState>, planned: Option<beam_odata::Summary>) -> Option<[f64; N]> {
     let planned = planned?;
     let rows = feed::run(state, planned.sql, &planned.params, N).await.ok()?;
     let row = rows.first()?;

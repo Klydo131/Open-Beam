@@ -237,6 +237,9 @@ pub struct Draft {
     /// The name of the file on the person's computer, for display only.
     pub original_name: String,
     pub created_at: String,
+    /// How the server made it from other datasets; `None` for a file someone
+    /// added. It becomes the dataset's first description.
+    pub origin: Option<String>,
 }
 
 /// A personal API token as listed in Settings. The secret itself is shown
@@ -266,7 +269,7 @@ pub const MAX_TOKENS: i64 = 20;
 
 const UPLOAD_COLUMNS: &str =
     "id, name, owner_id, file, created_at, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates";
-const DRAFT_COLUMNS: &str = "id, owner_id, file, original_name, created_at";
+const DRAFT_COLUMNS: &str = "id, owner_id, file, original_name, created_at, origin";
 
 pub const MAX_PROFILE_CHARS: usize = 64;
 /// Longest description of a dataset or a column.
@@ -444,6 +447,7 @@ impl Store {
             ("uploads", "strict_dates", "INTEGER NOT NULL DEFAULT 0"),
             ("api_tokens", "expires_at", "TEXT"),
             ("api_tokens", "datasets", "TEXT"),
+            ("drafts", "origin", "TEXT"),
             ("questions", "verified_rows", "INTEGER"),
             ("questions", "verified_digest", "TEXT"),
         ] {
@@ -896,12 +900,18 @@ impl Store {
 
     // ------------------------------------------------------------ drafts
 
-    pub fn create_draft(&self, owner: i64, file: &str, original_name: &str) -> Result<Draft, AccountError> {
+    pub fn create_draft(
+        &self,
+        owner: i64,
+        file: &str,
+        original_name: &str,
+        origin: Option<&str>,
+    ) -> Result<Draft, AccountError> {
         let original: String = original_name.chars().filter(|c| !c.is_control()).take(200).collect();
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO drafts (owner_id, file, original_name) VALUES (?1, ?2, ?3)",
-            params![owner, file, original],
+            "INSERT INTO drafts (owner_id, file, original_name, origin) VALUES (?1, ?2, ?3, ?4)",
+            params![owner, file, original, origin],
         )?;
         Ok(conn.query_row(
             &format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE id = ?1"),
@@ -954,12 +964,14 @@ impl Store {
     pub fn save_draft(&self, draft: i64, name: &str, cleaning: Cleaning) -> Result<Upload, AccountError> {
         let mut conn = self.conn();
         let transaction = conn.transaction()?;
-        let found: Option<(i64, String)> = transaction
-            .query_row("SELECT owner_id, file FROM drafts WHERE id = ?1", [draft], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+        let found: Option<(i64, String, Option<String>)> = transaction
+            .query_row(
+                "SELECT owner_id, file, origin || ' Made on ' || date(created_at) || ' (UTC).' FROM drafts WHERE id = ?1",
+                [draft],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .optional()?;
-        let (owner, file) = found.ok_or(AccountError::UploadNotFound)?;
+        let (owner, file, origin) = found.ok_or(AccountError::UploadNotFound)?;
         let inserted = transaction.execute(
             "INSERT INTO uploads (name, owner_id, file, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -985,6 +997,12 @@ impl Store {
         // A new dataset never inherits what was written about an older one
         // that had the same name.
         forget_curation(&transaction, name)?;
+        if let Some(origin) = origin {
+            transaction.execute(
+                "INSERT INTO notes (dataset, column_name, text, updated_by) VALUES (?1, '', ?2, ?3)",
+                params![name, origin, owner],
+            )?;
+        }
         let upload = transaction.query_row(
             &format!("SELECT {UPLOAD_COLUMNS} FROM uploads WHERE id = ?1"),
             [id],
@@ -1179,6 +1197,7 @@ fn read_draft(row: &Row<'_>) -> rusqlite::Result<Draft> {
         file: row.get(2)?,
         original_name: row.get(3)?,
         created_at: row.get(4)?,
+        origin: row.get(5)?,
     })
 }
 
@@ -2063,7 +2082,7 @@ mod tests {
         // A new dataset that reuses a free name starts with nothing, even if
         // notes were left behind by a built-in dataset of that name.
         store.set_note("ledger", "", "Old built-in ledger.", admin.id).unwrap();
-        let draft = store.create_draft(admin.id, "b2.csv", "ledger.csv").unwrap();
+        let draft = store.create_draft(admin.id, "b2.csv", "ledger.csv", None).unwrap();
         store.save_draft(draft.id, "ledger", Cleaning::default()).unwrap();
         assert!(store.notes("ledger").unwrap().is_empty());
 
@@ -2098,6 +2117,27 @@ mod tests {
             store.add_question("full", "one more", "group=a", admin.id, None),
             Err(AccountError::TooMany(_))
         ));
+    }
+
+    #[test]
+    fn a_dataset_made_from_others_starts_with_a_description_saying_so() {
+        let (store, admin) = store_with_admin();
+        let origin = "The rows of a, then the rows of b.";
+        let made = store
+            .create_draft(admin.id, "c1.parquet", "a and b", Some(origin))
+            .unwrap();
+        assert_eq!(made.origin.as_deref(), Some(origin));
+        store.set_note("both", "", "About an older dataset.", admin.id).unwrap();
+        store.save_draft(made.id, "both", Cleaning::default()).unwrap();
+        let notes = store.notes("both").unwrap();
+        let made_on = &made.created_at[..10];
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, format!("{origin} Made on {made_on} (UTC)."));
+        assert_eq!(notes[0].updated_by.as_deref(), Some("ada"));
+        // A file someone added has nothing written about it yet.
+        let file = store.create_draft(admin.id, "c2.csv", "c.csv", None).unwrap();
+        store.save_draft(file.id, "plain", Cleaning::default()).unwrap();
+        assert!(store.notes("plain").unwrap().is_empty());
     }
 
     #[test]
@@ -2219,7 +2259,7 @@ mod tests {
     #[test]
     fn drafts_are_saved_into_datasets_all_or_nothing() {
         let (store, admin) = store_with_admin();
-        let draft = store.create_draft(admin.id, "f1.csv", "Budget\u{0}.csv").unwrap();
+        let draft = store.create_draft(admin.id, "f1.csv", "Budget\u{0}.csv", None).unwrap();
         assert_eq!(draft.original_name, "Budget.csv", "control characters are dropped");
         assert_eq!(store.drafts_of(admin.id).unwrap(), vec![draft.clone()]);
         assert!(store.uploads().unwrap().is_empty(), "a draft is not a dataset");
@@ -2258,7 +2298,7 @@ mod tests {
             Err(AccountError::UploadNotFound)
         ));
 
-        let old = store.create_draft(admin.id, "f2.csv", "old.csv").unwrap();
+        let old = store.create_draft(admin.id, "f2.csv", "old.csv", None).unwrap();
         assert!(store.expired_drafts(7).unwrap().is_empty());
         store
             .conn()

@@ -50,6 +50,12 @@ does not change the dataset; add the new version as a new dataset.
 
 ![The Add data page with a file chosen](../images/screens/add-data.png)
 
+## Make one table from two
+
+On the **Add data** page, select **Combine two datasets** to look up columns
+from one dataset in another, or to stack the rows of both. See
+[Combine and clean data](04-combine-and-clean-data.md#in-the-browser).
+
 ## Who can see it
 
 A dataset you add is visible to you and to administrators only, until you

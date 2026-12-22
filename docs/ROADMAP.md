@@ -40,7 +40,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
 - [x] Read-only MCP server for AI assistants
 - [x] A time limit on every query
 - [ ] First published release, and signed downloads
-- [ ] Combine datasets from the browser (join, de-duplicate) without SQL
+- [x] Combine datasets from the browser (join, de-duplicate) without SQL
 
 ## 0.4 — Connect to your data
 

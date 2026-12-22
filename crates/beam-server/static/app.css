@@ -84,7 +84,9 @@ dd { margin: 0; }
 
 label { display: block; margin: 0.9rem 0 0.3rem; font-weight: 500; }
 input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.45rem 0.6rem; max-width: 100%; }
-.narrow input { width: 100%; }
+.narrow :is(input, select) { width: 100%; }
+.panel > .actions { margin-top: 1.25rem; }
+main > section + .panel { margin-top: 1.25rem; }
 .narrow input[type="checkbox"], .narrow input[type="radio"] { width: auto; }
 button { font: inherit; font-weight: 600; cursor: pointer; color: var(--primary-ink); background: var(--primary); border: 1px solid var(--primary); border-radius: 6px; padding: 0.45rem 0.9rem; }
 button:hover { filter: brightness(1.08); }
@@ -177,6 +179,8 @@ h2.section { margin: 1.5rem 0 0.75rem; color: var(--muted); font-size: 0.95rem; 
 .people { list-style: none; margin: 0; padding: 0; }
 .people li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; padding: 0.6rem 0; border-bottom: 1px solid var(--border); }
 .people li:last-child { border-bottom: 0; }
+fieldset { border: 0; margin: 0 0 1rem; padding: 0; }
+legend { font-weight: 600; padding: 0; }
 label.check, label.choice { display: flex; align-items: flex-start; gap: 0.5rem; font-weight: 400; margin: 0.5rem 0; }
 label.check input, label.choice input { margin-top: 0.3rem; }
 .tools summary { cursor: pointer; font-weight: 600; }

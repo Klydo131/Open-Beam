@@ -172,6 +172,7 @@ pub async fn review(
         h1 { "Review before saving" }
         (notice(&query))
         p.lead { "From " strong { (draft.original_name) } ". Only you can see this draft. Nothing is saved as a dataset until you press " strong { "Save" } "." }
+        @if let Some(origin) = &draft.origin { p { (origin) } }
         div.stats {
             div { strong { (preview.row_count) } span { "rows" } }
             div { strong { (preview.columns.len()) } span { "columns" } }
@@ -275,8 +276,8 @@ pub async fn review(
         }
         form.panel.narrow method="post" action={ "/data/drafts/" (draft.id) "/discard" } {
             input type="hidden" name="csrf" value=(csrf);
-            h2 { "Not the right file?" }
-            p { "Discarding deletes this draft. Your original file is not affected." }
+            h2 { "Not what you wanted?" }
+            p { "Discarding deletes this draft. " @if draft.origin.is_some() { "The datasets it came from are" } @else { "Your original file is" } " not affected." }
             button.quiet type="submit" { "Discard draft" }
         }
     };
