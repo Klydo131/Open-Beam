@@ -676,6 +676,7 @@ pub async fn about(
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::About, &[], table::can_manage(&signed, &entry)))
+        (crate::fresh::line(&state, &set.name))
         (notice(&query))
 
         section.panel {

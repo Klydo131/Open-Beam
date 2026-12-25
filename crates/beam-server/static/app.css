@@ -140,6 +140,7 @@ td.null { color: var(--muted); }
 .saved-views a { padding: 0.15rem 0.7rem; overflow-wrap: anywhere; }
 .saved-views a[aria-current] { border-color: var(--accent); font-weight: 600; }
 .tabs { display: flex; gap: 0.25rem; margin: 0 0 1rem; border-bottom: 1px solid var(--border); }
+.tabs + .hint { margin-bottom: 1rem; }
 .tabs a { padding: 0.4rem 0.9rem; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tabs a:hover { color: var(--text); text-decoration: none; }
 .tabs a[aria-current="page"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }

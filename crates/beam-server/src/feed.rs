@@ -162,6 +162,17 @@ pub async fn run(
     }
 }
 
+/// Names the version of the data in the address of a next page. Not a `$`
+/// name, which OData keeps for itself.
+const DATA_VERSION: &str = "data_version";
+
+fn data_changed() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "The data changed while it was being downloaded. Refresh again to get all of it.",
+    )
+}
+
 fn plan_error(e: beam_odata::QueryError) -> Response {
     let status = if e.is_not_implemented() {
         StatusCode::NOT_IMPLEMENTED
@@ -186,6 +197,13 @@ pub async fn collection(
         Ok(plan) => plan,
         Err(e) => return plan_error(e),
     };
+    // Every page of a download must come from the same data. Rows of two
+    // versions side by side would look complete and add up to nothing real,
+    // so a download overtaken by newer data stops, and starts again.
+    let version = state.engine.version(&set.name);
+    if options.iter().any(|(k, v)| k == DATA_VERSION && *v != version) {
+        return data_changed();
+    }
     let mut rows = match run(&state, plan.rows_sql.clone(), &plan.rows_params, plan.columns.len()).await {
         Ok(rows) => rows,
         Err(failure) => return failure.response(),
@@ -222,16 +240,23 @@ pub async fn collection(
         };
     }
 
+    if state.engine.version(&set.name) != version {
+        return data_changed();
+    }
     // More rows exist and the client did not ask for fewer than a full page.
     if truncated && plan.top.is_none_or(|top| top > plan.page_size) {
         let mut link = form_urlencoded::Serializer::new(String::new());
-        for (key, value) in options.iter().filter(|(k, _)| k != "$skip" && k != "$top") {
+        for (key, value) in options
+            .iter()
+            .filter(|(k, _)| k != "$skip" && k != "$top" && k != DATA_VERSION)
+        {
             link.append_pair(key, value);
         }
         if let Some(top) = plan.top {
             link.append_pair("$top", &(top - plan.page_size).to_string());
         }
         link.append_pair("$skip", &plan.skip.saturating_add(plan.page_size).to_string());
+        link.append_pair(DATA_VERSION, &version);
         body.insert(
             "@odata.nextLink".into(),
             format!("{base}/{}?{}", set.name, link.finish()).into(),

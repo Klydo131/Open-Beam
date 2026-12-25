@@ -13,6 +13,7 @@ mod curate;
 mod developers;
 mod export;
 mod feed;
+mod fresh;
 mod learn;
 mod mcp;
 mod model;
@@ -300,6 +301,7 @@ async fn serve(config: config::Config, open: bool) -> Result<(), String> {
             audit::flush();
         }
     });
+    tokio::spawn(fresh::keep_up(state.clone()));
     // Unreviewed drafts are swept hourly, not only at start-up.
     let sweeper = state.clone();
     tokio::spawn(async move {

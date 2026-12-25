@@ -789,8 +789,8 @@ impl Checks {
 }
 
 /// Checks the model against the data. The model names only configured
-/// datasets, which do not change while the server runs, so the checks run
-/// once; one that could not run is tried again after [`RETRY_FAILED`].
+/// datasets, so the checks run once, and again after a changed file is taken
+/// up ([`crate::fresh::reload`] forgets them); one that could not run is tried again after [`RETRY_FAILED`].
 /// Concurrent first views wait for a single run.
 pub async fn checks(state: &Arc<AppState>, model: &Model) -> Arc<Checks> {
     let mut kept = state.model_checks.lock().await;
@@ -1008,6 +1008,7 @@ pub async fn metric(
     // The facts behind the number, each one checkable: what it is, over
     // which rows, from which dataset, under which model.
     let entry = crate::catalog::find(state, account, &dataset).ok_or_else(unknown)?;
+    let as_of = crate::fresh::as_of(state, &dataset);
     let rows = crate::api::rows_counted(state, &entry.set, text("filter")).await?;
     let about = json!({
         "metric": metric.name,
@@ -1049,7 +1050,7 @@ pub async fn metric(
         answer.extend(value.clone());
     }
     // The definition is agreed in the model; the number itself is not checked.
-    answer["provenance"] = crate::api::provenance("metric", &dataset, text("filter"), rows, false);
+    answer["provenance"] = crate::api::provenance("metric", &dataset, text("filter"), rows, false, as_of);
     Ok(answer)
 }
 

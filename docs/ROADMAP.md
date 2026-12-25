@@ -46,7 +46,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
 
 - [ ] PostgreSQL and SQLite as dataset sources
 - [ ] Excel workbooks (`.xlsx`) as dataset sources
-- [ ] Reload datasets without restarting
+- [x] Take up changed data files without restarting, and say how old the data is
 - [ ] Built-in TLS
 
 ## 0.5 — Dashboards and automation

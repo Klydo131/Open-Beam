@@ -954,6 +954,121 @@ async fn a_combination_that_makes_no_sense_is_explained_and_makes_nothing() {
     assert_eq!(upload_files(&site), 1);
 }
 
+/// Replaces a configured file with a version a minute newer, and has it taken up.
+async fn replace_file(site: &Site, file: &str, text: &str) {
+    let path = site._dir.path().join(file);
+    std::fs::write(&path, text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+        .unwrap();
+    crate::fresh::reload(&site.state).await;
+    crate::fresh::reload(&site.state).await;
+}
+
+const NEWER_SALES: &str = "order_id,region,amount,sold_on,shipped_at\n7,ZZ,1.5,2024-01-05,2024-01-06 08:30:00\n";
+
+#[tokio::test]
+async fn a_changed_file_is_served_everywhere_with_its_date() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(&site, &bob, &csrf, "m.csv", MEMBERS, "members").await;
+    let as_of = || crate::fresh::as_of(&site.state, "sales").unwrap();
+    let old = as_of();
+    for page in [
+        "/datasets/sales",
+        "/datasets/sales/chart",
+        "/datasets/sales/pivot",
+        "/datasets/sales/about",
+    ] {
+        let body = get(&site, page, Some(&bob)).await.body;
+        assert!(body.contains(&format!("<time datetime=\"{old}\">")), "{page}");
+        assert!(!body.contains("ZZ"));
+    }
+    replace_file(&site, "sales.csv", NEWER_SALES).await;
+    let new = as_of();
+    assert_ne!(new, old);
+    for page in [
+        "/datasets/sales",
+        "/datasets/sales/chart?group=region&measure=amount&aggregate=sum",
+    ] {
+        let body = get(&site, page, Some(&bob)).await.body;
+        assert!(
+            body.contains(&new) && body.contains("ZZ") && !body.contains(&old),
+            "{page}"
+        );
+    }
+    let summary = feed(&site, "/api/v1/datasets/sales/summary?group=region").await.json();
+    assert_eq!(summary["provenance"]["data_as_of"], new.as_str(), "{summary}");
+    let about = feed(&site, "/api/v1/datasets/sales").await.json();
+    assert_eq!(
+        (&about["data_as_of"], &about["data_problem"]),
+        (&json!(new), &Value::Null)
+    );
+    // An upload never changes, so it has no date to give.
+    assert!(!get(&site, "/datasets/members", Some(&bob))
+        .await
+        .body
+        .contains("Data from"));
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_used_is_reported_and_the_last_good_data_stays() {
+    let site = site(false, 100);
+    let (bob, _) = sign_in(&site, "bob", USER_PASSWORD).await;
+    replace_file(&site, "sales.csv", "order_id,<b>area</b>\n1,EU\n").await;
+    let page = get(&site, "/datasets/sales", Some(&bob)).await.body;
+    assert!(page.contains("its columns are different"), "{page}");
+    assert!(page.contains("New: &lt;b&gt;area&lt;/b&gt;."), "{page}");
+    assert!(page.contains("Until then you are seeing the data from") && page.contains("30.25"));
+    let about = feed(&site, "/api/v1/datasets/sales").await.json();
+    assert!(about["data_problem"].as_str().unwrap().contains("Gone: region"));
+    let line = crate::audit::written().lock().unwrap().join("\n");
+    assert!(line.contains("data_reloaded"));
+}
+
+#[tokio::test]
+async fn pages_of_one_download_never_mix_two_versions_of_the_data() {
+    let site = site(false, 50);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let first = feed(&site, "/odata/many").await.json();
+    let next = first["@odata.nextLink"].as_str().unwrap();
+    let next = next[next.find("/odata").unwrap()..].to_string();
+
+    // Someone else's upload, and another file, change nothing here.
+    upload(&site, &bob, &csrf, "m.csv", MEMBERS, "members").await;
+    replace_file(&site, "sales.csv", NEWER_SALES).await;
+    let second = feed(&site, &next).await.json();
+    assert_eq!(second["value"][0]["id"], 51);
+    let last = second["@odata.nextLink"].as_str().unwrap();
+    assert_eq!(last.matches("data_version").count(), 1, "{last}");
+
+    let rows: String = (1..=120).map(|n| format!("{n},new {n}\n")).collect();
+    replace_file(&site, "many.csv", &format!("id,label\n{rows}")).await;
+    let refused = feed(&site, &next).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    assert!(refused.body.contains("Refresh again"), "{}", refused.body);
+    // Starting again gives the new data.
+    let again = feed(&site, "/odata/many").await.json();
+    assert_eq!(again["value"][0]["label"], "new 1");
+}
+
+#[tokio::test]
+async fn the_model_is_checked_again_after_its_data_changes() {
+    let site = site_with_model(
+        false,
+        100,
+        Some("[[object]]\nname = \"Order\"\ndataset = \"sales\"\nkey = \"order_id\"\n"),
+    );
+    let model = site.state.model().unwrap();
+    let rows = |checks: Arc<crate::model::Checks>| checks.keys[0].unwrap()[0];
+    assert_eq!(rows(crate::model::checks(&site.state, &model).await), 4.0);
+    replace_file(&site, "sales.csv", NEWER_SALES).await;
+    assert_eq!(rows(crate::model::checks(&site.state, &model).await), 1.0);
+}
+
 #[tokio::test]
 async fn a_view_can_be_saved_opened_and_removed_by_its_owner_only() {
     let site = site(false, 100);
@@ -1473,7 +1588,7 @@ async fn feed_pages_follow_next_links_to_the_end() {
     assert_eq!(first["value"].as_array().unwrap().len(), 3);
     let next = first["@odata.nextLink"].as_str().unwrap();
     assert_eq!(
-        next,
+        next.split("&data_version=").next().unwrap(),
         "http://beam.test:9000/odata/sales?%24orderby=order_id+desc&%24skip=3"
     );
 
@@ -1491,7 +1606,7 @@ async fn feed_pages_follow_next_links_to_the_end() {
     assert!(big["@odata.nextLink"]
         .as_str()
         .unwrap()
-        .ends_with("?%24top=1&%24skip=3"));
+        .contains("?%24top=1&%24skip=3&data_version="));
 }
 
 #[tokio::test]

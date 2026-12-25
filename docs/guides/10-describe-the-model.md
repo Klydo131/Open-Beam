@@ -57,7 +57,7 @@ two datasets can see it.
   keeps empty values.
 - When both datasets are kept as fast copies, so is the join, so it
   reads as quickly as either of them. It is made again when either file
-  changes and the server restarts.
+  changes.
 - A looked-up column that would have the same name as one of the
   dataset's own (an order that already has `customer_name`) is refused,
   rather than renamed where nobody would notice.

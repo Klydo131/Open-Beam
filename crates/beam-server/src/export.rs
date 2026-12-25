@@ -96,6 +96,8 @@ pub struct About {
     pub sort: Option<String>,
     /// UTC, when the file was made.
     pub made_at: String,
+    /// When the data was last changed, if known.
+    pub as_of: Option<String>,
     /// Per column: its meaning, if written.
     pub meanings: Vec<(String, String)>,
 }
@@ -229,6 +231,9 @@ pub fn to_excel(
     if let Some(sort) = &about.sort {
         pair(info, "Sorted by", sort)?;
     }
+    if let Some(as_of) = &about.as_of {
+        pair(info, "Data from", as_of)?;
+    }
     pair(info, "Made", &format!("{} UTC, from Open Beam", about.made_at))?;
     pair(
         info,
@@ -311,6 +316,7 @@ async fn export(
     let Ok(plan) = beam_odata::plan(set, &options, EXPORT_LIMIT) else {
         return failed();
     };
+    let as_of = crate::fresh::as_of(&state, &name).map(|at| crate::fresh::readable(&at));
     let rows = match feed::run(&state, plan.rows_sql, &plan.rows_params, plan.columns.len()).await {
         Ok(rows) => rows,
         Err(feed::QueryFailure::TimedOut) => {
@@ -354,6 +360,7 @@ async fn export(
             .replace('T', " ")
             .trim_end_matches('Z')
             .to_string(),
+        as_of,
         meanings: notes
             .iter()
             .filter(|n| !n.column.is_empty())

@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 pub mod read_as;
+mod reload;
 mod runtime;
 pub use read_as::{ReadAs, Suggestion};
+pub use reload::{Freshness, Reloaded};
 use runtime::{parse_size, Gate, Metrics};
 pub use runtime::{Limits, Outcome, SlowQuery, Stats, LATENCY_BUCKETS_MS};
 
@@ -193,12 +195,17 @@ pub struct Engine {
     datasets: RwLock<Vec<Dataset>>,
     /// Column-store copies of file datasets, by dataset name.
     cache: Mutex<std::collections::HashMap<String, PathBuf>>,
+    /// Where each configured or joined dataset's rows come from. Taken after
+    /// `cache` when both are held.
+    origins: Mutex<std::collections::HashMap<String, reload::Origin>>,
+    /// Copies replaced by newer ones, kept until no query can be reading them.
+    retired: Mutex<Vec<(std::time::Instant, PathBuf)>>,
     gate: Gate,
     /// Places for queries streamed to a client (PostgreSQL access). A
     /// streaming query keeps its place while the client reads, so slow
     /// readers get places of their own and cannot hold everyone else's.
     stream_gate: Gate,
-    /// Goes up whenever a dataset is added or removed, so anything worked
+    /// Goes up whenever a dataset is added, removed or reloaded, so anything worked
     /// out from the data can tell whether it is still current.
     generation: std::sync::atomic::AtomicU64,
     metrics: Metrics,
@@ -245,11 +252,15 @@ impl Engine {
         let mut datasets = Vec::new();
         let mut allowed_paths = Vec::new();
         let mut names = HashSet::new();
+        let mut origins = std::collections::HashMap::new();
 
         for spec in specs {
             if !is_identifier(&spec.name) || !names.insert(spec.name.to_ascii_lowercase()) {
                 return Err(EngineError::InvalidName(spec.name.clone()));
             }
+            // Noted before the file is read: a change while it is read is
+            // then seen as one, and read again.
+            let served = reload::stamp_of(spec);
             let source = match &spec.source {
                 Source::File { path, format } => {
                     let unreadable = || EngineError::Unreadable {
@@ -264,6 +275,9 @@ impl Engine {
                         None => return Err(EngineError::UnknownFormat(spec.name.clone())),
                     };
                     allowed_paths.push(quote_literal(path_text));
+                    if let Some(origin) = reload::Origin::file(&conn, spec, &path, served) {
+                        origins.insert(spec.name.clone(), origin);
+                    }
                     format!("{reader}({})", quote_literal(path_text))
                 }
                 // Wrapping the text as a subquery means only a SELECT can parse.
@@ -315,13 +329,15 @@ impl Engine {
                 reason: e.to_string(),
             })?;
         }
-        Ok(Self {
+        let engine = Self {
             query_timeout_ms: std::sync::atomic::AtomicU64::new(DEFAULT_QUERY_TIMEOUT.as_millis() as u64),
             stopped: std::sync::atomic::AtomicBool::new(false),
             conn: Mutex::new(conn),
             adding: Mutex::new(()),
             datasets: RwLock::new(datasets),
             cache: Mutex::new(cache),
+            origins: Mutex::new(origins),
+            retired: Mutex::new(Vec::new()),
             gate: Gate::new(limits.max_concurrent),
             stream_gate: Gate::new(STREAMS_AT_ONCE.min(limits.max_concurrent)),
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -329,7 +345,9 @@ impl Engine {
             memory_limit_bytes,
             spill_limit_bytes,
             upload_dir,
-        })
+        };
+        engine.note_queries(specs);
+        Ok(engine)
     }
 
     /// Every dataset, in the order they were added.
@@ -741,18 +759,10 @@ impl Engine {
         };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
         let dataset = create_view(&conn, &spec, &format!("({sql}) AS query"))?;
-        // When both sides are column-store copies, so is the join: both are
-        // fixed while the server runs. The key covers the copies, which change
-        // with their files, and the join itself.
-        let copies = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.get(from).cloned().zip(cache.get(to).cloned())
-        };
-        if let (Some(dir), Some((from_copy, to_copy))) = (self.upload_dir.as_deref(), copies) {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (CACHE_VERSION, &from_copy, &to_copy, &sql).hash(&mut hasher);
-            match materialize(&conn, dir, &dataset, hasher.finish()) {
+        // When both sides are column-store copies, so is the join.
+        let key = join_key(&self.cache.lock().unwrap_or_else(|e| e.into_inner()), from, to, &sql);
+        if let (Some(dir), Some(key)) = (self.upload_dir.as_deref(), key) {
+            match materialize(&conn, dir, &dataset, key) {
                 Ok(file) => {
                     self.cache
                         .lock()
@@ -762,6 +772,10 @@ impl Engine {
                 Err(e) => eprintln!("beam: dataset '{name}' is joined on every read: {e}"),
             }
         }
+        self.origins.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            name.to_string(),
+            reload::Origin::Joined([from.to_string(), to.to_string()], sql),
+        );
         self.datasets
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -770,8 +784,8 @@ impl Engine {
         Ok(dataset)
     }
 
-    /// Changes whenever the datasets do: one is added or removed. Data in
-    /// files is read when the server starts, so it is current until then.
+    /// Changes whenever the datasets do: one is added, removed, or reloaded
+    /// because its file changed.
     pub fn generation(&self) -> u64 {
         self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -779,10 +793,14 @@ impl Engine {
     /// Removes a dataset added with [`Engine::add_upload`]. The file is left
     /// for the caller to delete.
     pub fn remove(&self, name: &str) -> Result<(), EngineError> {
+        // A reload under way would put back what is removed here.
+        let _adding = self.adding.lock().unwrap_or_else(|e| e.into_inner());
         let mut datasets = self.datasets.write().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch(&format!("DROP VIEW IF EXISTS {}", quote_ident(name)))?;
         datasets.retain(|d| d.name != name);
+        drop(datasets);
+        self.origins.lock().unwrap_or_else(|e| e.into_inner()).remove(name);
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(file) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).remove(name) {
             let _ = std::fs::remove_file(file);
@@ -1156,9 +1174,38 @@ fn cache_key(path: &Path, extra: &str) -> Option<u64> {
 /// points the view at it. The copy is written under a temporary name and
 /// renamed, so a half-written file is never read.
 fn materialize(conn: &Connection, dir: &Path, dataset: &Dataset, key: u64) -> Result<PathBuf, EngineError> {
+    let file = write_copy(conn, dir, &dataset.name, dataset, key)?;
+    point_at(conn, &dataset.name, &file)?;
+    Ok(file)
+}
+
+/// Identifies the copy of a join of two datasets that have copies: those
+/// copies, whose names change with their files, and the join itself.
+fn join_key(copies: &std::collections::HashMap<String, PathBuf>, from: &str, to: &str, sql: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (CACHE_VERSION, copies.get(from)?, copies.get(to)?, sql).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// Makes `name` read the copy at `file`.
+fn point_at(conn: &Connection, name: &str, file: &Path) -> Result<(), EngineError> {
+    let path = file
+        .to_str()
+        .ok_or_else(|| EngineError::UploadDir(file.to_path_buf()))?;
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE VIEW {} AS SELECT * FROM read_parquet({})",
+        quote_ident(name),
+        quote_literal(path)
+    ))?;
+    Ok(())
+}
+
+/// Writes the copy of `dataset` that belongs to `name`, unless it is there.
+fn write_copy(conn: &Connection, dir: &Path, name: &str, dataset: &Dataset, key: u64) -> Result<PathBuf, EngineError> {
     let folder = dir.join(CACHE_DIR);
     std::fs::create_dir_all(&folder).map_err(|_| EngineError::UploadDir(folder.clone()))?;
-    let file = folder.join(format!("{}-{key:016x}.parquet", dataset.name.to_ascii_lowercase()));
+    let file = folder.join(format!("{}-{key:016x}.parquet", name.to_ascii_lowercase()));
     let text = |p: &Path| {
         p.to_str()
             .map(str::to_string)
@@ -1167,7 +1214,7 @@ fn materialize(conn: &Connection, dir: &Path, dataset: &Dataset, key: u64) -> Re
     if !file.exists() {
         let partial = folder.join(format!(
             "{}-{key:016x}.{}.partial",
-            dataset.name.to_ascii_lowercase(),
+            name.to_ascii_lowercase(),
             std::process::id()
         ));
         let order = if dataset.key == ROW_KEY {
@@ -1188,11 +1235,6 @@ fn materialize(conn: &Connection, dir: &Path, dataset: &Dataset, key: u64) -> Re
             return Err(e);
         }
     }
-    conn.execute_batch(&format!(
-        "CREATE OR REPLACE VIEW {} AS SELECT * FROM read_parquet({})",
-        quote_ident(&dataset.name),
-        quote_literal(&text(&file)?)
-    ))?;
     Ok(file)
 }
 
@@ -1549,11 +1591,17 @@ fn stack_sql(first: &Dataset, second: &Dataset) -> String {
     )
 }
 
-fn create_view(conn: &Connection, spec: &DatasetSpec, source: &str) -> Result<Dataset, EngineError> {
+/// The names and types of a source's columns, as it declares them.
+fn declared(conn: &Connection, source: &str) -> Result<Vec<(String, String)>, EngineError> {
     let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {source}"))?;
-    let source_columns: Vec<(String, String)> = describe
+    let columns = describe
         .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
         .collect::<Result<_, _>>()?;
+    Ok(columns)
+}
+
+fn create_view(conn: &Connection, spec: &DatasetSpec, source: &str) -> Result<Dataset, EngineError> {
+    let source_columns = declared(conn, source)?;
     if source_columns.is_empty() {
         return Err(EngineError::Empty(spec.name.clone()));
     }

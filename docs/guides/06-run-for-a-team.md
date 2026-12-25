@@ -121,5 +121,32 @@ Two things are yours to keep safe: `beam.toml` and the accounts file
 
 Open Beam does not host your data. It reads the files you list, from wherever
 you keep them, and stores only accounts in a small SQLite file beside
-`beam.toml`. Reading directly from PostgreSQL and SQLite
+`beam.toml`.
+
+### When a file changes
+
+Replace a data file and Open Beam takes it up by itself, 10 to 20 seconds
+after the file stops changing. No restart is needed. Every page and chart,
+Excel, Power BI and every dataset worked out from the file move to the new
+data together. The line under a dataset's tabs says when its data last
+changed.
+
+If the new file cannot be used, the last good data stays and the page says
+why. That happens when:
+
+- **the file is missing or cannot be read**: put it back;
+- **its columns are different**: restart Open Beam to use the new columns;
+- **values no longer fit their column**, such as words, or decimals in a
+  column that held whole numbers: correct the file, or restart Open Beam to
+  read its columns afresh.
+
+A large refresh in Excel or Power BI that is overtaken by new data stops
+with an error instead of mixing old and new rows. Refresh again.
+
+Two things still need a restart: changes to `beam.toml`, and a link that now
+points at a different file. When adding data is turned off
+(`max_upload_mb = 0`), files are read directly each time instead, so changes
+show at once.
+
+Reading directly from PostgreSQL and SQLite
 databases that you operate is on the [roadmap](../ROADMAP.md).

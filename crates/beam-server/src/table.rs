@@ -589,6 +589,7 @@ pub async fn dataset(
             }
         }
         (dataset_tabs(set, Tab::Table, &carried, can_manage(&signed, &entry)))
+        (crate::fresh::line(&state, &set.name))
         (web::notice(&told))
         (crate::views::links(set, &saved, &here))
         @for note in &repeats { p.notice role="status" { (note) } }

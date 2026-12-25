@@ -103,12 +103,15 @@ fn describe(state: &AppState, entry: &Entry) -> Value {
         .map(|p| json!({ "name": p.name, "type": type_name(p.edm) }))
         .collect();
     let curated = crate::curate::describe(state, entry, &mut columns);
+    let fresh = state.engine.freshness(&entry.set.name);
     json!({
         "name": entry.set.name,
         "description": curated["description"],
         "key": entry.set.key,
         "source": if entry.upload.is_some() { "uploaded" } else { "built-in" },
         "owner": owner,
+        "data_as_of": crate::fresh::as_of(state, &entry.set.name),
+        "data_problem": fresh.and_then(|f| f.problem),
         "columns": columns,
         "verified_questions": curated["verified_questions"],
     })
@@ -171,6 +174,7 @@ pub async fn answer_question(state: &Arc<AppState>, account: &Account, name: &st
             format!("This question no longer fits the data: {message} Ask the dataset's owner to check it."),
         )
     })?;
+    let as_of = crate::fresh::as_of(state, &entry.set.name);
     let mut answer = summary(state, account, &entry.set.name, &options).await?;
     let check = crate::curate::Freshness::of(&question, &answer);
     let filter = options.iter().find(|(k, _)| k == "filter").map(|(_, v)| v.as_str());
@@ -180,6 +184,7 @@ pub async fn answer_question(state: &Arc<AppState>, account: &Account, name: &st
         filter,
         answer["rows_counted"].as_f64().unwrap_or(0.0),
         check.is_unchanged(),
+        as_of,
     );
     Ok(json!({
         "question": question.question,
@@ -290,6 +295,9 @@ pub async fn summary(
     pairs: &[(String, String)],
 ) -> Result<Value, ApiError> {
     let entry = catalog::find(state, account, name).ok_or_else(ApiError::not_found)?;
+    // Before the figures are worked out: data taken up meanwhile then makes
+    // the answer look older than it is, never newer.
+    let as_of = crate::fresh::as_of(state, name);
     let get = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     if let Some((key, _)) = pairs
         .iter()
@@ -352,7 +360,7 @@ pub async fn summary(
         "rows_counted": rows,
         "worked_out_as": worked_out(pairs, rows),
         "query": query,
-        "provenance": provenance("ad_hoc", &entry.set.name, get("filter"), rows, false),
+        "provenance": provenance("ad_hoc", &entry.set.name, get("filter"), rows, false, as_of),
     }))
 }
 
@@ -360,8 +368,16 @@ pub async fn summary(
 /// answer it is, from which dataset and rows, when, and whether anyone
 /// responsible for the data has verified it. Only a verified question whose
 /// answer has not changed since is `verified`; everything else, an AI's own
-/// question included, is marked as not verified.
-pub fn provenance(kind: &str, dataset: &str, filter: Option<&str>, rows: f64, verified: bool) -> Value {
+/// question included, is marked as not verified. `as_of` is how old the data
+/// is, from [`crate::fresh::as_of`].
+pub fn provenance(
+    kind: &str,
+    dataset: &str,
+    filter: Option<&str>,
+    rows: f64,
+    verified: bool,
+    as_of: Option<String>,
+) -> Value {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -372,6 +388,7 @@ pub fn provenance(kind: &str, dataset: &str, filter: Option<&str>, rows: f64, ve
         "filter": filter,
         "rows_counted": rows,
         "computed_at": crate::net::rfc3339(seconds),
+        "data_as_of": as_of,
     })
 }
 
@@ -644,6 +661,8 @@ fn openapi_document() -> Value {
                     "key": { "type": "string" },
                     "verified_questions": { "type": "array", "items": { "type": "object", "properties": { "id": { "type": "integer" }, "question": { "type": "string" }, "verified_by": { "type": ["string", "null"] }, "verified_at": { "type": "string" } } } },
                     "source": { "enum": ["built-in", "uploaded"] }, "owner": { "type": ["string", "null"] },
+                    "data_as_of": { "type": ["string", "null"], "format": "date-time" },
+                    "data_problem": { "type": ["string", "null"], "description": "Why a newer version of the file is not being served, if one is not." },
                     "columns": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "description": { "type": "string" }, "type": { "enum": ["boolean", "integer", "number", "decimal", "text", "date", "datetime"] } } } },
                 } },
                 "Rows": { "type": "object", "properties": {
@@ -666,6 +685,7 @@ fn openapi_document() -> Value {
                     "filter": { "type": ["string", "null"] },
                     "rows_counted": { "type": "number" },
                     "computed_at": { "type": "string", "format": "date-time" },
+                    "data_as_of": { "type": ["string", "null"], "format": "date-time", "description": "When the file behind the dataset was last changed; the oldest, if there are several. Null for uploads." },
                 } },
             },
         },

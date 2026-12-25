@@ -394,6 +394,7 @@ pub async fn pivot(
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::Pivot, &carried, table::can_manage(&signed, &entry)))
+        (crate::fresh::line(&state, &set.name))
         (crate::model::card(&state, &set.name))
         (crate::learn::spot("pivot", "choose what to add up, a column for rows and one across, then Show."))
         form.filter method="get" action={ "/datasets/" (set.name) "/pivot" } {
