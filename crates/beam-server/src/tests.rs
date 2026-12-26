@@ -1069,6 +1069,203 @@ async fn the_model_is_checked_again_after_its_data_changes() {
     assert_eq!(rows(crate::model::checks(&site.state, &model).await), 1.0);
 }
 
+const AGREED: &[u8] = b"order,price\nA-1,100\n a-2 ,50.10\nA-3,20\nA-3,5\nA-4,70\n0012,9\n,3\n1001,8\n";
+const BILLED: &[u8] = b"order,charged\nA-1,100\nA-2,50.1\nA-3,25\nA-4,82.5\n12,9\n<b>X</b>,40\n1001,8.04\n";
+const CHECK: &str =
+    "first=agreed&second=billed&first_item=order&second_item=order&first_amount=price&second_amount=charged";
+
+async fn two_lists(site: &Site) -> (String, String) {
+    let (bob, csrf) = sign_in(site, "bob", USER_PASSWORD).await;
+    upload(site, &bob, &csrf, "agreed.csv", AGREED, "agreed").await;
+    upload(site, &bob, &csrf, "billed.csv", BILLED, "billed").await;
+    (bob, csrf)
+}
+
+/// The download as rows of fields; none of these hold a comma.
+async fn check_rows(site: &Site, cookie: &str, query: &str) -> Vec<Vec<String>> {
+    let reply = get(site, &format!("/check/csv?{query}"), Some(cookie)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let text = reply.body.trim_start_matches('\u{feff}').to_string();
+    text.lines()
+        .map(|l| l.split(',').map(|f| f.trim_matches('"').to_string()).collect())
+        .collect()
+}
+
+#[tokio::test]
+async fn two_lists_are_checked_the_way_a_person_reads_them() {
+    let site = site(false, 100);
+    let (bob, _) = two_lists(&site).await;
+    let page = get(&site, &format!("/check?{CHECK}"), Some(&bob)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    // A-1, a-2 despite capitals, spaces and 50.10, A-3 in two parts.
+    for (count, what) in [
+        ("3", "agree"),
+        ("2", "different"),
+        ("2", "only in agreed"),
+        ("2", "only in billed"),
+    ] {
+        let stat = format!("<strong>{count}</strong><span>{what}</span>");
+        assert!(page.body.contains(&stat), "{stat} in {}", page.body);
+    }
+    assert!(page.body.contains("0012 in agreed, 12 in billed"));
+    assert!(page.body.contains("1 row of agreed has nothing in order"));
+    assert!(page.body.contains("1 item is on several rows of agreed"));
+    assert!(page.body.contains("&lt;b&gt;X&lt;/b&gt;") && !page.body.contains("<b>X"));
+    // 265.1 - 12 + 49 + 12.54 = 314.64
+    let bridge = page.body.split_once("Why the totals differ").unwrap().1;
+    for figure in ["265.1", "−12", "+49", "+12.54", "314.64"] {
+        assert!(bridge.contains(&format!(">{figure}<")), "{figure}");
+    }
+    let rows = check_rows(&site, &bob, CHECK).await;
+    assert_eq!(
+        rows[0],
+        [
+            "Item",
+            "Result",
+            "agreed amount",
+            "billed amount",
+            "Difference",
+            "agreed rows",
+            "billed rows"
+        ]
+    );
+    assert_eq!(rows[1][..5], ["<b>X</b>", "Only in billed", "", "40.0", "40.0"]);
+    assert_eq!(rows[2][..5], ["A-4", "Different", "70.0", "82.5", "12.5"]);
+    assert_eq!(rows.len(), 7);
+}
+
+#[tokio::test]
+async fn small_differences_can_be_allowed_as_an_amount_or_a_share() {
+    let site = site(false, 100);
+    let (bob, _) = two_lists(&site).await;
+    let different = |rows: Vec<Vec<String>>| {
+        let names: Vec<String> = rows
+            .into_iter()
+            .filter(|r| r[1] == "Different")
+            .map(|r| r[0].clone())
+            .collect();
+        names.join(" ")
+    };
+    for (allow, left) in [
+        ("", "A-4 1001"),
+        ("0.04", "A-4"),
+        ("0.03", "A-4 1001"),
+        ("1%25", "A-4"),
+        ("20%25", ""),
+        ("12.5", ""),
+    ] {
+        let rows = check_rows(&site, &bob, &format!("{CHECK}&allow={allow}")).await;
+        assert_eq!(different(rows), left, "allowing {allow}");
+    }
+    for bad in ["-1", "a", "%25", "NaN", "inf"] {
+        let refused = get(&site, &format!("/check?{CHECK}&allow={bad}"), Some(&bob)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(refused.body.contains("a number such as 5"));
+    }
+    // What is allowed still shows in the bridge, so it adds up.
+    let page = get(&site, &format!("/check?{CHECK}&allow=0.04"), Some(&bob)).await.body;
+    assert!(page.contains("Small differences you allow") && page.contains(">+0.04<") && page.contains(">+12.5<"));
+}
+
+#[tokio::test]
+async fn presence_alone_can_be_checked_and_numbers_match_text() {
+    let site = site(false, 100);
+    let (bob, csrf) = two_lists(&site).await;
+    upload(&site, &bob, &csrf, "scans.csv", b"code,at\n1001.0,1\n7.5,2\n", "scans").await;
+    let query = "first=agreed&second=scans&first_item=order&second_item=code";
+    let rows = check_rows(&site, &bob, query).await;
+    assert_eq!(rows[0], ["Item", "Result", "agreed rows", "scans rows"]);
+    assert!(!rows.iter().any(|r| r[0] == "1001"), "{rows:?}");
+    assert!(rows.iter().any(|r| r[0] == "7.5" && r[1] == "Only in scans"));
+    let page = get(&site, &format!("/check?{query}"), Some(&bob)).await.body;
+    assert!(!page.contains("Why the totals differ"));
+}
+
+#[tokio::test]
+async fn a_check_shows_only_what_the_person_may_see() {
+    let site = site(false, 100);
+    let (bob, csrf) = two_lists(&site).await;
+    let saved = submit(
+        &site,
+        &bob,
+        &csrf,
+        "/check/save",
+        &[("name", "Weekly"), ("settings", CHECK)],
+    )
+    .await;
+    assert_eq!(saved.location(), format!("/check?{CHECK}&ok=check-saved"));
+    let id = site.state.accounts.views(account_id(&site, "bob"), "").unwrap()[0].id;
+    assert!(get(&site, "/check", Some(&bob)).await.body.contains(">Weekly</a>"));
+
+    site.state.accounts.create("cat", USER_PASSWORD, Role::User).unwrap();
+    let cat_id = account_id(&site, "cat").to_string();
+    submit(&site, &bob, &csrf, "/datasets/agreed/share", &[("account", &cat_id)]).await;
+    let (cat, cat_csrf) = sign_in(&site, "cat", USER_PASSWORD).await;
+    for uri in ["/check", "/check/csv", "/check/excel"] {
+        let refused = get(&site, &format!("{uri}?{CHECK}"), Some(&cat)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert!(!refused.body.contains("82.5") && !refused.body.contains("charged"));
+        assert_eq!(
+            get(&site, &format!("{uri}?{CHECK}"), None).await.status,
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert!(!get(&site, "/check", Some(&cat)).await.body.contains("Weekly"));
+    let kept = submit(
+        &site,
+        &cat,
+        &cat_csrf,
+        "/check/save",
+        &[("name", "x"), ("settings", CHECK)],
+    )
+    .await;
+    assert_eq!(kept.location(), "/check?error=check");
+    submit(&site, &cat, &cat_csrf, &format!("/check/{id}/remove"), &[]).await;
+    assert!(
+        get(&site, "/check", Some(&bob)).await.body.contains("Weekly"),
+        "not Cat's to remove"
+    );
+    let no_token = submit(&site, &bob, "wrong", &format!("/check/{id}/remove"), &[]).await;
+    assert_eq!(no_token.status, StatusCode::FORBIDDEN);
+    submit(&site, &bob, &csrf, &format!("/check/{id}/remove"), &[]).await;
+    assert!(!get(&site, "/check", Some(&bob)).await.body.contains("Weekly"));
+}
+
+#[tokio::test]
+async fn choices_that_make_no_check_are_explained() {
+    let site = site(false, 100);
+    let (bob, _) = two_lists(&site).await;
+    for (query, why) in [
+        ("first=agreed&second=agreed", "two different datasets"),
+        ("first=agreed&second=nothing", "from the lists"),
+        (
+            "first=agreed&second=billed&first_item=order",
+            "names the item in each list",
+        ),
+        (
+            "first=agreed&second=billed&first_item=order&second_item=nope",
+            "names the item in each list",
+        ),
+        (
+            "first=agreed&second=billed&first_item=order&second_item=order&first_amount=price",
+            "in both lists, or in neither",
+        ),
+        (
+            "first=agreed&second=billed&first_item=order&second_item=order&first_amount=order&second_amount=order",
+            "in both lists, or in neither",
+        ),
+    ] {
+        let page = get(&site, &format!("/check?{query}"), Some(&bob)).await;
+        assert_eq!(page.status, StatusCode::BAD_REQUEST, "{query}");
+        assert!(page.body.contains(why), "{query}");
+    }
+    // Columns are suggested, so most people only press Check.
+    let page = get(&site, "/check?first=agreed&second=billed", Some(&bob)).await;
+    assert_eq!(page.body.matches("<option value=\"order\" selected>").count(), 2);
+    assert!(page.body.contains("<option value=\"price\" selected>"));
+    assert!(page.body.contains("<option value=\"charged\" selected>"));
+}
+
 const STOCK: &[u8] = b"item,units\nbolt,10\nnut,20\npin,30\n";
 const NEWER_STOCK: &[u8] = b"item,units\nnut,25\npin,30\n<b>cap</b>,5\n";
 

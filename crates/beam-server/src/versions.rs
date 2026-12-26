@@ -12,6 +12,7 @@
 use crate::app::AppState;
 use crate::auth::Signed;
 use crate::chart::format_number;
+use crate::check::signed_number;
 use crate::review::{engine_cleaning, owned_draft, CsrfForm};
 use crate::uploads::{format_of, managed};
 use crate::web::{check_csrf, layout, message_page, notice, page, redirect, require_signed_in};
@@ -61,15 +62,6 @@ async fn compare(
     })
     .await
     .unwrap_or(Err(EngineError::Busy))
-}
-
-/// A difference with its sign, or a dash for none.
-fn signed_number(value: f64) -> String {
-    match format_number(value) {
-        zero if zero == "0" => "–".into(),
-        text if text.starts_with('-') => text.replacen('-', "−", 1),
-        text => format!("+{text}"),
-    }
 }
 
 fn moved(total: &Total) -> bool {

@@ -32,6 +32,10 @@ you already use, starting with Microsoft Excel and Power BI.
   **Basic** mode keeps it simple; **Advanced** adds column choice, more
   filters and ready-made Excel and Power BI connections. No scripts run in
   the browser.
+- **Check two lists.** Lay an invoice beside the agreed prices, a delivery
+  beside its order, or a stock count beside the system. See what is missing or
+  different and why the totals differ. Save the check and open it again next
+  week. See [Check two lists](docs/guides/12-check-two-lists.md).
 - **Work together.** A People directory with personal contacts, and sharing
   dataset by dataset.
 - **Export anywhere.** Download exactly the view on screen as Excel or CSV
@@ -152,6 +156,7 @@ where to start. For installing and running it, step-by-step guides, in order:
 9. [Describe, verify and watch your data](docs/guides/09-describe-verify-and-watch.md)
 10. [Describe the model](docs/guides/10-describe-the-model.md)
 11. [Back up and restore](docs/guides/11-back-up-and-restore.md)
+12. [Check two lists](docs/guides/12-check-two-lists.md)
 
 ## Architecture
 

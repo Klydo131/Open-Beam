@@ -7,6 +7,7 @@ mod auth;
 mod backup;
 mod catalog;
 mod chart;
+mod check;
 mod combine;
 mod config;
 mod curate;

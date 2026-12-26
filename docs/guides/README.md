@@ -16,5 +16,6 @@ task in the app itself, pointing at the control to use.
 9. [Describe, verify and watch your data](09-describe-verify-and-watch.md)
 10. [Describe the model](10-describe-the-model.md): the business objects behind the datasets and how they link
 11. [Back up and restore](11-back-up-and-restore.md)
+12. [Check two lists against each other](12-check-two-lists.md): invoices and prices, orders and deliveries, counts and stock
 
 For how Open Beam works inside, read the [architecture](../ARCHITECTURE.md).

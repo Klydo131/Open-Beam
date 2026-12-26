@@ -47,6 +47,7 @@ enum Place {
     About,
     AddData,
     Combine,
+    Check,
     Share,
     Accounts,
     Model,
@@ -235,6 +236,19 @@ const LESSONS: &[Lesson] = &[
         audience: Audience::Everyone,
     },
     Lesson {
+        id: "check",
+        title: "Check one list against another",
+        steps: &[
+            "On the Datasets page, choose Check two lists, then the two lists.",
+            "Say which column names the item and which amounts should be equal.",
+            "Work through what is missing or different, or download it.",
+        ],
+        picture: &["Agreed", "Billed", "Check"],
+        point: 2,
+        place: Place::Check,
+        audience: Audience::Everyone,
+    },
+    Lesson {
         id: "share",
         title: "Share a dataset with a colleague",
         steps: &[
@@ -387,6 +401,8 @@ fn try_it(
     Ok(match lesson.place {
         Place::Home => format!("/{anchor}"),
         Place::AddData => format!("/data/new{anchor}"),
+        Place::Check if visible.len() < 2 => return Err("You need two datasets to check."),
+        Place::Check => format!("/check{anchor}"),
         Place::Combine if visible.len() < 2 => return Err("You need two datasets to combine."),
         Place::Combine => format!("/data/combine{anchor}"),
         Place::Accounts => format!("/admin/accounts{anchor}"),

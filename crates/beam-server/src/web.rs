@@ -264,6 +264,8 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
         Some("updated") => Some("Updated. The version before is kept under Sharing, in case you need to go back."),
         Some("swapped") => Some("The other version is in use now."),
         Some("discarded") => Some("Draft discarded."),
+        Some("check-saved") => Some("Check saved. Open it here whenever the lists have been updated."),
+        Some("check-removed") => Some("Check removed. The lists are unchanged."),
         Some("view-saved") => Some("View saved. Find it at the top of this page."),
         Some("view-removed") => Some("View removed. The data is unchanged."),
         Some("token-revoked") => Some("Token revoked. Anything using it can no longer connect."),
@@ -287,6 +289,11 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
             "That view was not saved. Give it a name of up to {} characters; if it has one, choose fewer columns.",
             beam_accounts::MAX_VIEW_NAME_CHARS
         )),
+        Some("check") => Some(format!(
+            "That check was not saved. Give it a name of up to {} characters.",
+            beam_accounts::MAX_VIEW_NAME_CHARS
+        )),
+        Some("checks-full") => Some(AccountError::TooMany("saved checks").to_string()),
         Some("views-full") => Some(AccountError::TooMany("saved views").to_string()),
         Some(_) => Some("That did not work. Please try again.".to_string()),
         None => None,
@@ -549,7 +556,7 @@ pub async fn home(State(state): App, Query(query): Query<HashMap<String, String>
                 h1 { "Datasets" }
                 p.lede { "Choose a dataset to see its description, verified answers and watches, or open it to filter, chart and download." }
             }
-            div.actions { a.button href="/data/new" { "Add data" } a.button.quiet href="/watches" { "Watches" } }
+            div.actions { a.button href="/data/new" { "Add data" } a.button.quiet href="/check" { "Check two lists" } a.button.quiet href="/watches" { "Watches" } }
         }
         (notice(&query))
         @if !entries.is_empty() { (stacks::counters(&entries, &facts)) }

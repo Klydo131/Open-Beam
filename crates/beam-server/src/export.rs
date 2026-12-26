@@ -41,7 +41,7 @@ fn csv_text(text: &str) -> String {
 
 /// Excel's own limits on a sheet. Exceeding them would make the file fail to
 /// build or open, so the person is told why instead.
-fn excel_limit(columns: &[Property], rows: &[Vec<Value>]) -> Option<&'static str> {
+pub fn excel_limit(columns: &[Property], rows: &[Vec<Value>]) -> Option<&'static str> {
     const MAX_COLUMNS: usize = 16_384;
     const MAX_CELL_CHARACTERS: usize = 32_767;
     if columns.len() > MAX_COLUMNS {
@@ -339,9 +339,6 @@ async fn export(
     let columns = plan.columns;
     let set_name = set.name.clone();
     let notes = state.accounts.notes(&set.name).unwrap_or_default();
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     let about = About {
         dataset: set.name.clone(),
         description: notes.iter().find(|n| n.column.is_empty()).map(|n| n.text.clone()),
@@ -356,10 +353,7 @@ async fn export(
                 }
             )
         }),
-        made_at: crate::net::rfc3339(seconds)
-            .replace('T', " ")
-            .trim_end_matches('Z')
-            .to_string(),
+        made_at: made_at(),
         as_of,
         meanings: notes
             .iter()
@@ -373,9 +367,15 @@ async fn export(
             )
             .collect(),
     };
+    download(kind, &set_name, columns, rows, about).await
+}
+
+/// The rows as a file to save. `name` is a plain name made by the server.
+pub async fn download(kind: Kind, name: &str, columns: Vec<Property>, rows: Vec<Vec<Value>>, about: About) -> Response {
+    let sheet = name.to_string();
     let built = tokio::task::spawn_blocking(move || match kind {
         Kind::Csv => Ok(to_csv(&columns, &rows)),
-        Kind::Excel => to_excel(&set_name, &columns, &rows, &about).map_err(|e| e.to_string()),
+        Kind::Excel => to_excel(&sheet, &columns, &rows, &about).map_err(|e| e.to_string()),
     })
     .await;
     let Ok(Ok(bytes)) = built else {
@@ -392,17 +392,18 @@ async fn export(
             "xlsx",
         ),
     };
-    // Dataset names are plain identifiers, so they are safe inside the header.
-    let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{}.{extension}\"", set.name))
-        .unwrap_or(HeaderValue::from_static("attachment"));
-    (
-        [
-            (CONTENT_TYPE, HeaderValue::from_static(content_type)),
-            (CONTENT_DISPOSITION, disposition),
-        ],
-        bytes,
-    )
-        .into_response()
+    attachment(bytes, content_type, &format!("{name}.{extension}"))
+}
+
+/// Now, in UTC, as a workbook says it.
+pub fn made_at() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    crate::net::rfc3339(seconds)
+        .replace('T', " ")
+        .trim_end_matches('Z')
+        .to_string()
 }
 
 /// A file to download, named `file_name` (a plain name made by the server).
