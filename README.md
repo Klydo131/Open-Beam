@@ -34,8 +34,8 @@ you already use, starting with Microsoft Excel and Power BI.
   the browser.
 - **Check two lists.** Lay an invoice beside the agreed prices, a delivery
   beside its order, or a stock count beside the system. See what is missing or
-  different and why the totals differ. Save the check and open it again next
-  week. See [Check two lists](docs/guides/12-check-two-lists.md).
+  different and why the totals differ. Record what you decided and why, and see
+  it again when the same item comes back next week. See [Check two lists](docs/guides/12-check-two-lists.md).
 - **Work together.** A People directory with personal contacts, and sharing
   dataset by dataset.
 - **Export anywhere.** Download exactly the view on screen as Excel or CSV

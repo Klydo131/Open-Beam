@@ -287,6 +287,10 @@ pub const MAX_PER_DATASET: i64 = 50;
 pub const MAX_WATCHES: i64 = 500;
 /// Longest name of a saved view.
 pub const MAX_VIEW_NAME_CHARS: usize = 60;
+/// Longest reason given for a decision.
+pub const MAX_REASON_CHARS: usize = 300;
+/// Most decisions, earlier ones included, on one check.
+pub const MAX_DECISIONS: u64 = 20_000;
 /// Longest stored settings of a question, watch or view, in bytes.
 pub const MAX_SETTINGS_BYTES: usize = 4096;
 
@@ -407,6 +411,21 @@ impl Store {
                  settings   TEXT NOT NULL,
                  UNIQUE (account_id, dataset, name)
              );
+             CREATE TABLE IF NOT EXISTS decisions (
+                 id            INTEGER PRIMARY KEY,
+                 first         TEXT NOT NULL COLLATE NOCASE,
+                 second        TEXT NOT NULL COLLATE NOCASE,
+                 basis         TEXT NOT NULL,
+                 item          TEXT NOT NULL,
+                 verdict       TEXT NOT NULL CHECK (verdict IN ('accept', 'dispute', 'ask')),
+                 reason        TEXT NOT NULL,
+                 outcome       TEXT NOT NULL,
+                 first_amount  REAL,
+                 second_amount REAL,
+                 decided_by    INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+                 decided_at    TEXT NOT NULL DEFAULT (datetime('now'))
+             );
+             CREATE INDEX IF NOT EXISTS decisions_by_check ON decisions (first, second, basis);
              CREATE TABLE IF NOT EXISTS shares (
                  upload_id  INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
                  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -478,15 +497,15 @@ impl Store {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How many descriptions, verified questions, watches and saved views
-    /// (everyone's) are kept for
+    /// How many descriptions, verified questions, watches, saved views
+    /// (everyone's) and decisions are kept for
     /// `dataset` (matched by name, as everywhere).
-    pub fn curation_count(&self, dataset: &str) -> Result<[u64; 4], AccountError> {
+    pub fn curation_count(&self, dataset: &str) -> Result<[u64; 5], AccountError> {
         let conn = self.conn();
-        let mut counts = [0; 4];
-        for (slot, table) in counts.iter_mut().zip(DATASET_TABLES) {
+        let mut counts = [0; 5];
+        for (slot, (table, about)) in counts.iter_mut().zip(DATASET_TABLES) {
             let n: i64 = conn.query_row(
-                &format!("SELECT count(*) FROM {table} WHERE dataset = ?1"),
+                &format!("SELECT count(*) FROM {table} WHERE {about}"),
                 [dataset],
                 |row| row.get(0),
             )?;
@@ -1449,6 +1468,61 @@ pub struct SavedView {
     pub settings: String,
 }
 
+/// What someone decided about an item that two lists disagree on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The difference is fine.
+    Accept,
+    /// The other side has to put it right.
+    Dispute,
+    /// Not decided: someone has to find out.
+    Ask,
+}
+
+impl Verdict {
+    pub const ALL: [Verdict; 3] = [Verdict::Accept, Verdict::Dispute, Verdict::Ask];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Accept => "accept",
+            Verdict::Dispute => "dispute",
+            Verdict::Ask => "ask",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.as_str() == text)
+    }
+}
+
+/// The check a decision belongs to: its two datasets, and the columns
+/// compared, written the same way every time.
+#[derive(Debug, Clone, Copy)]
+pub struct Checked<'a> {
+    pub first: &'a str,
+    pub second: &'a str,
+    pub basis: &'a str,
+}
+
+/// An item as it stood when it was decided on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Standing {
+    pub item: String,
+    pub outcome: String,
+    pub amounts: [Option<f64>; 2],
+}
+
+/// One decision. Later ones about the same item are added, never written
+/// over it, so what was thought before stays readable.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub on: Standing,
+    pub verdict: Verdict,
+    pub reason: String,
+    pub by: Option<String>,
+    pub at: String,
+}
+
 /// What a watch checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchKind {
@@ -1518,12 +1592,19 @@ pub struct Watch {
     pub value: Option<f64>,
 }
 
-/// Tables holding what people keep about a dataset, matched by its name.
-const DATASET_TABLES: [&str; 4] = ["notes", "questions", "watches", "views"];
+/// Tables holding what people keep about a dataset, and how a row is
+/// matched to its name.
+const DATASET_TABLES: [(&str, &str); 5] = [
+    ("notes", "dataset = ?1"),
+    ("questions", "dataset = ?1"),
+    ("watches", "dataset = ?1"),
+    ("views", "dataset = ?1"),
+    ("decisions", "first = ?1 OR second = ?1"),
+];
 
 fn forget_curation(conn: &Connection, dataset: &str) -> Result<(), rusqlite::Error> {
-    for table in DATASET_TABLES {
-        conn.execute(&format!("DELETE FROM {table} WHERE dataset = ?1"), [dataset])?;
+    for (table, about) in DATASET_TABLES {
+        conn.execute(&format!("DELETE FROM {table} WHERE {about}"), [dataset])?;
     }
     Ok(())
 }
@@ -1735,6 +1816,78 @@ impl Store {
         if removed == 0 {
             return Err(AccountError::ItemNotFound);
         }
+        Ok(())
+    }
+
+    /// Every decision on a check, the newest first.
+    pub fn decisions(&self, check: Checked) -> Result<Vec<Decision>, AccountError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT d.item, d.outcome, d.first_amount, d.second_amount, d.verdict, d.reason, a.username, d.decided_at \
+             FROM decisions d LEFT JOIN accounts a ON a.id = d.decided_by \
+             WHERE d.first = ?1 AND d.second = ?2 AND d.basis = ?3 ORDER BY d.id DESC",
+        )?;
+        let decisions = statement
+            .query_map(params![check.first, check.second, check.basis], |row| {
+                Ok(Decision {
+                    on: Standing {
+                        item: row.get(0)?,
+                        outcome: row.get(1)?,
+                        amounts: [row.get(2)?, row.get(3)?],
+                    },
+                    // The CHECK constraint allows only the known verdicts.
+                    verdict: Verdict::parse(&row.get::<_, String>(4)?).unwrap_or(Verdict::Ask),
+                    reason: row.get(5)?,
+                    by: row.get(6)?,
+                    at: row.get(7)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(decisions)
+    }
+
+    /// Records one decision about each of `items`: all of them, or none.
+    pub fn decide(
+        &self,
+        check: Checked,
+        items: &[Standing],
+        verdict: Verdict,
+        reason: &str,
+        by: i64,
+    ) -> Result<(), AccountError> {
+        let reason = clean_text(reason, MAX_REASON_CHARS, false)?;
+        if reason.is_empty() || check.basis.len() > MAX_SETTINGS_BYTES {
+            return Err(AccountError::InvalidText);
+        }
+        let mut conn = self.conn();
+        let transaction = conn.transaction()?;
+        let held: i64 = transaction.query_row(
+            "SELECT count(*) FROM decisions WHERE first = ?1 AND second = ?2 AND basis = ?3",
+            params![check.first, check.second, check.basis],
+            |row| row.get(0),
+        )?;
+        if held.unsigned_abs() + items.len() as u64 > MAX_DECISIONS {
+            return Err(AccountError::TooMany("decisions"));
+        }
+        for on in items {
+            transaction.execute(
+                "INSERT INTO decisions (first, second, basis, item, verdict, reason, outcome, first_amount, \
+                 second_amount, decided_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    check.first,
+                    check.second,
+                    check.basis,
+                    on.item,
+                    verdict.as_str(),
+                    reason,
+                    on.outcome,
+                    on.amounts[0],
+                    on.amounts[1],
+                    by
+                ],
+            )?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -2238,10 +2391,59 @@ mod tests {
 
         assert_eq!(
             store.curation_count("budget").unwrap(),
-            [0, 0, 0, MAX_PER_DATASET.unsigned_abs()]
+            [0, 0, 0, MAX_PER_DATASET.unsigned_abs(), 0]
         );
         store.delete_upload(upload.id).unwrap();
         assert!(store.views(bob.id, "budget").unwrap().is_empty());
+    }
+
+    #[test]
+    fn decisions_are_added_never_replaced_and_go_with_either_dataset() {
+        let (store, admin) = store_with_admin();
+        let check = |first, second, basis| super::Checked { first, second, basis };
+        let on = |item: &str| super::Standing {
+            item: item.into(),
+            outcome: "different".into(),
+            amounts: [Some(0.1 + 0.2), None],
+        };
+        let (weekly, both) = (check("agreed", "billed", "price"), [on("A"), on("B")]);
+        store
+            .decide(weekly, &both, super::Verdict::Ask, " who? ", admin.id)
+            .unwrap();
+        store
+            .decide(weekly, &both[..1], super::Verdict::Accept, "fuel", admin.id)
+            .unwrap();
+        let held = store.decisions(weekly).unwrap();
+        let read: Vec<_> = held
+            .iter()
+            .map(|d| (d.on.item.as_str(), d.verdict.as_str(), d.reason.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [("A", "accept", "fuel"), ("B", "ask", "who?"), ("A", "ask", "who?")]
+        );
+        assert_eq!(held[0].on, both[0], "the figures come back exactly");
+        assert_eq!(held[0].by.as_deref(), Some(admin.username.as_str()));
+        for other in [check("agreed", "billed", "weight"), check("billed", "agreed", "price")] {
+            assert!(store.decisions(other).unwrap().is_empty());
+        }
+        for reason in [" ", "a\u{7}", &"x".repeat(super::MAX_REASON_CHARS + 1)] {
+            let refused = store.decide(weekly, &both, super::Verdict::Accept, reason, admin.id);
+            assert!(matches!(refused, Err(AccountError::InvalidText)));
+        }
+        let many = vec![on("C"); super::MAX_DECISIONS as usize - 2];
+        let refused = store.decide(weekly, &many, super::Verdict::Accept, "all", admin.id);
+        assert!(matches!(refused, Err(AccountError::TooMany(_))));
+        assert_eq!(store.decisions(weekly).unwrap().len(), 3, "all or none");
+        // A later dataset of either name starts empty.
+        for gone in ["AGREED", "billed"] {
+            store
+                .decide(weekly, &both, super::Verdict::Accept, "ok", admin.id)
+                .unwrap();
+            assert_ne!(store.curation_count(gone).unwrap()[4], 0);
+            store.forget_dataset(gone).unwrap();
+            assert!(store.decisions(weekly).unwrap().is_empty());
+        }
     }
 
     #[test]

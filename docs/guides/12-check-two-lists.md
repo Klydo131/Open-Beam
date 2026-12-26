@@ -29,8 +29,36 @@ Much careful work comes down to laying one list beside another:
   `PO 12`. They still count as missing. Whether they are the same is yours
   to decide.
 - **Items**: the largest differences first. Select an amount to see the rows
-  behind it. **Download Excel** holds every item that does not agree, to work
-  through or send to the other party.
+  behind it. **Download Excel** holds every item that does not agree.
+
+## Decide, and say why
+
+Under **Items**, tick the ones you looked into. One decision can cover many, for
+example every shipment with the same fuel charge. Then choose:
+
+| Choice | When | What happens |
+|---|---|---|
+| **Accept** | The difference is fine | It leaves **To look into** |
+| **Dispute** | The other side has to correct it | It moves to **Disputed**, with what the disputes come to |
+| **Ask** | Someone has to find out | It stays in **To look into**, with the question |
+
+Say why in a few words. The reason is the useful part: someone who joins next
+year can read why a charge was accepted, not only that it was.
+
+- **A decision covers the figures you saw.** If an amount changes later, the item
+  is back under **To look into**, showing what was decided before, on which
+  figures, by whom and why.
+- **Nothing is written over.** Changed your mind? Decide again. The earlier
+  decision stays under **Earlier**.
+- **Everyone who may see both lists sees the decisions**, reasons and names, and
+  can add their own. Nobody else does.
+- Decisions belong to the two lists and the columns compared. Comparing
+  quantities instead of prices, or swapping the two lists, starts afresh.
+- Deleting either dataset deletes the decisions with it. Updating one with a new
+  file keeps them.
+
+To send the disputes to the other party, open **Disputed** and download it. The
+file holds your reasons and names, so read it first.
 
 ## Next week
 

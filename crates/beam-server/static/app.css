@@ -401,3 +401,17 @@ table.pivot tbody th a { color: var(--link); }
 section.snippet pre { margin: 0.4rem 0 0; padding: 0.7rem 0.9rem; background: var(--raised); border: 1px solid var(--border); border-radius: 6px; font-size: 0.82em; overflow-x: auto; white-space: pre; }
 section.snippet pre code { background: none; border: 0; padding: 0; font-size: inherit; white-space: pre; }
 table.pivot .blank { font-style: italic; color: var(--muted); }
+
+/* Deciding about items two lists disagree on. */
+th label.choice { margin: 0; }
+td.decision { min-width: 14rem; max-width: 26rem; white-space: normal; overflow-wrap: anywhere; }
+td.decision details > summary { margin-top: 0.2rem; }
+td.decision .who { white-space: nowrap; }
+/* Leaves the decision in view under a long list. */
+@media screen and (min-width: 40rem) and (min-height: 40rem) { #items form .tablewrap.rows { max-height: 55vh; } }
+#items .hint { margin: 0 0 0.6rem; }
+#items .actions.after { margin: 1.5rem 0 0.6rem; }
+.decide { max-width: 34rem; margin: 1.25rem 0; scroll-margin-top: 1rem; }
+.decide #reason { width: 100%; box-sizing: border-box; }
+.decide #reason-hint { margin: 0.35rem 0 0.9rem; }
+#items + form { margin: 1.5rem 0; }

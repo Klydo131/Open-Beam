@@ -298,7 +298,7 @@ fn upload_page(signed: &Signed, state: &AppState, update: &str, error: Option<&s
                 ol {
                     li { "You see which rows are new, gone or changed, and what that does to each total." }
                     li { "Only when you press " strong { "Use this version" } " does anything change." }
-                    li { "Sharing, descriptions, saved views, checked answers and watches stay. You can go back to the version before." }
+                    li { "Sharing, descriptions, saved views, checked answers, decisions and watches stay. You can go back to the version before." }
                 }
                 p.hint { "The new file needs the same column names, in any order." }
             }
@@ -630,7 +630,7 @@ pub async fn sharing(
         }
         section.panel.narrow.danger {
             h2 { "Delete this dataset" }
-            p { "Removes it for everyone, including from Excel and Power BI. The original file on your computer is not affected." }
+            p { "Removes it for everyone, including from Excel and Power BI, with what was written and decided about it. The original file on your computer is not affected." }
             form method="post" action={ "/datasets/" (set.name) "/delete" } {
                 input type="hidden" name="csrf" value=(csrf);
                 label.check { input type="checkbox" name="confirm" value="yes" required; "I understand this cannot be undone" }

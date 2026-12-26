@@ -53,7 +53,7 @@ does not change the dataset until you [update it](#update-it-with-a-new-file).
 ## Update it with a new file
 
 When next week's file arrives, update the dataset instead of adding another.
-Its name, sharing, descriptions, saved views, checked answers and watches
+Its name, sharing, descriptions, saved views, checked answers, decisions and watches
 stay, and so do the Excel and Power BI files that read it.
 
 1. Open the dataset and select **Update data**. (Adding the file the usual way

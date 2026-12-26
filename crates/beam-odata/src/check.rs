@@ -10,6 +10,7 @@
 
 use crate::query::QueryError;
 use crate::{quote_ident, EdmType, EntitySet, Literal};
+use serde_json::{json, Value};
 
 /// One of the two lists: the column that names the item and, unless only
 /// presence is checked, the amount to compare.
@@ -58,11 +59,48 @@ impl Outcome {
     }
 }
 
+/// A decision already made about an item. It stands for as long as the item
+/// does: once its figures change, the item is open again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decided {
+    /// As [`Check::items`] gives it.
+    pub key: String,
+    pub outcome: Outcome,
+    pub amounts: [Option<f64>; 2],
+    /// Disputed; accepted otherwise.
+    pub disputed: bool,
+}
+
+/// Which items to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    /// Not agreeing, and without a decision that stands.
+    Open,
+    Accepted,
+    Disputed,
+    /// Not agreeing, decided or not.
+    Problems,
+    With(Outcome),
+}
+
+impl Which {
+    fn condition(self) -> String {
+        match self {
+            Which::Open => "outcome <> 'agree' AND stands IS NULL".into(),
+            Which::Accepted => "outcome <> 'agree' AND stands = 'accept'".into(),
+            Which::Disputed => "outcome <> 'agree' AND stands = 'dispute'".into(),
+            Which::Problems => "outcome <> 'agree'".into(),
+            Which::With(outcome) => format!("outcome = '{}'", outcome.code()),
+        }
+    }
+}
+
 /// Figures [`Check::totals`] returns, in order.
-pub const TOTALS: usize = 14;
+pub const TOTALS: usize = 17;
 /// Values in a row of [`Check::items`]: item, outcome, rows in each list,
-/// amount in each, difference, and what to look the rows up by in each.
-pub const ITEM_WIDTH: usize = 9;
+/// amount in each, difference, what to look the rows up by in each, the
+/// key it is matched by, and whether a decision about it stands.
+pub const ITEM_WIDTH: usize = 11;
 /// Values in a row of [`Check::alike`]: an item only in the first list, and
 /// one only in the second that differs in signs or leading zeros alone.
 pub const ALIKE_WIDTH: usize = 2;
@@ -124,7 +162,7 @@ fn grouped(side: Side) -> Result<String, QueryError> {
     ))
 }
 
-pub fn plan_check(first: Side, second: Side, allowance: Allowance) -> Result<Check, QueryError> {
+pub fn plan_check(first: Side, second: Side, allowance: Allowance, decided: &[Decided]) -> Result<Check, QueryError> {
     if first.amount.is_some() != second.amount.is_some() {
         return Err(QueryError::InvalidValue("amount"));
     }
@@ -135,23 +173,42 @@ pub fn plan_check(first: Side, second: Side, allowance: Allowance) -> Result<Che
     if !(limit.is_finite() && share.is_finite() && limit >= 0.0 && share >= 0.0) {
         return Err(QueryError::InvalidValue("allowance"));
     }
+    let decided = Value::from_iter(decided.iter().map(|d| {
+        json!({
+            "k": d.key, "o": d.outcome.code(), "s": if d.disputed { "dispute" } else { "accept" },
+            "va": d.amounts[0], "vb": d.amounts[1],
+        })
+    }))
+    .to_string();
+    let same = |v: &str| {
+        format!(
+            "(p.d.{v} IS NULL) = (m.{v} IS NULL) \
+             AND coalesce(abs(p.d.{v} - m.{v}) <= 1e-9 * greatest(abs(p.d.{v}), abs(m.{v})), true)"
+        )
+    };
     // Sums of decimals are off by a hair in floating point; a difference
     // beyond the ninth digit is that, not a discrepancy.
     let matched = format!(
-        "WITH a AS ({}), b AS ({}), j AS (SELECT coalesce(a.item, b.item) AS item, coalesce(a.k, b.k) AS k, \
+        "WITH p AS (SELECT unnest(from_json(?, \
+         '[{{\"k\":\"VARCHAR\",\"o\":\"VARCHAR\",\"s\":\"VARCHAR\",\"va\":\"DOUBLE\",\"vb\":\"DOUBLE\"}}]')) AS d), \
+         a AS ({}), b AS ({}), m AS (SELECT coalesce(a.item, b.item) AS item, coalesce(a.k, b.k) AS k, \
          a.raw AS ra, b.raw AS rb, coalesce(a.n, 0) AS na, coalesce(b.n, 0) AS nb, a.v AS va, b.v AS vb, \
          coalesce(b.v, 0) - coalesce(a.v, 0) AS d, \
          CASE WHEN a.n IS NULL THEN 'second' WHEN b.n IS NULL THEN 'first' \
          WHEN (a.v IS NULL) <> (b.v IS NULL) OR abs(b.v - a.v) > \
          CAST(? AS DOUBLE) + CAST(? AS DOUBLE) * abs(a.v) + 1e-9 * greatest(abs(a.v), abs(b.v)) \
          THEN 'different' ELSE 'agree' END AS outcome \
-         FROM a FULL JOIN b ON a.k = b.k)",
+         FROM a FULL JOIN b ON a.k = b.k), \
+         j AS (SELECT m.*, CASE WHEN p.d.o = m.outcome AND {} AND {} THEN p.d.s END AS stands \
+         FROM m LEFT JOIN p ON p.d.k = m.k)",
         grouped(first)?,
-        grouped(second)?
+        grouped(second)?,
+        same("va"),
+        same("vb")
     );
     Ok(Check {
         matched,
-        params: vec![Literal::Float(limit), Literal::Float(share)],
+        params: vec![Literal::Text(decided), Literal::Float(limit), Literal::Float(share)],
     })
 }
 
@@ -160,7 +217,8 @@ impl Check {
     /// second and agreeing; then the first total, what is only in the first,
     /// only in the second, the differences, the differences allowed, and the
     /// second total; then items on several rows in each list, and rows
-    /// without an item in each.
+    /// without an item in each; then items accepted and disputed, and the
+    /// difference the disputed ones make.
     pub fn totals(&self) -> String {
         let count = |o: Outcome| format!("count(*) FILTER (WHERE outcome = '{}')", o.code());
         let sum = |what: &str, o: Outcome| format!("sum({what}) FILTER (WHERE outcome = '{}')", o.code());
@@ -179,19 +237,32 @@ impl Check {
             "count(*) FILTER (WHERE nb > 1 AND k IS NOT NULL)".into(),
             "sum(na) FILTER (WHERE k IS NULL)".into(),
             "sum(nb) FILTER (WHERE k IS NULL)".into(),
+            format!("count(*) FILTER (WHERE {})", Which::Accepted.condition()),
+            format!("count(*) FILTER (WHERE {})", Which::Disputed.condition()),
+            format!("sum(d) FILTER (WHERE {})", Which::Disputed.condition()),
         ]
         .map(|f| format!("CAST(coalesce({f}, 0) AS DOUBLE)"));
         format!("{} SELECT {} FROM j", self.matched, figures.join(", "))
     }
 
-    /// The items with one of `outcomes`, largest difference first.
-    pub fn items(&self, outcomes: &[Outcome], limit: u64) -> String {
-        let codes: Vec<String> = outcomes.iter().map(|o| format!("'{}'", o.code())).collect();
+    /// The items asked for, largest difference first.
+    pub fn items(&self, which: Which, limit: u64) -> String {
+        self.select_items(&which.condition(), limit)
+    }
+
+    /// The items with these keys, and the values to bind.
+    pub fn named(&self, keys: &[&str]) -> (String, Vec<Literal>) {
+        let mut params = self.params.clone();
+        params.push(Literal::Text(json!(keys).to_string()));
+        let named = "k IN (SELECT unnest(from_json(?, '[\"VARCHAR\"]')))";
+        (self.select_items(named, keys.len() as u64), params)
+    }
+
+    fn select_items(&self, condition: &str, limit: u64) -> String {
         format!(
-            "{} SELECT item, outcome, CAST(na AS DOUBLE), CAST(nb AS DOUBLE), va, vb, round(d, 6), ra, rb FROM j \
-             WHERE outcome IN ({}) ORDER BY abs(d) DESC, item NULLS LAST, outcome LIMIT {limit}",
-            self.matched,
-            codes.join(", ")
+            "{} SELECT item, outcome, CAST(na AS DOUBLE), CAST(nb AS DOUBLE), va, vb, round(d, 6), ra, rb, k, stands \
+             FROM j WHERE {condition} ORDER BY abs(d) DESC, item NULLS LAST, outcome LIMIT {limit}",
+            self.matched
         )
     }
 

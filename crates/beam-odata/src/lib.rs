@@ -19,7 +19,7 @@ pub mod formula;
 /// the engine's own limit is 4 GB per value, and reaching it inside a join
 /// stops the engine for everyone. Every join is cut to this length.
 pub const MAX_TEXT: usize = 10_000;
-pub use check::{plan_check, Allowance, Check, Outcome, Side, ALIKE_WIDTH, ITEM_WIDTH, TOTALS};
+pub use check::{plan_check, Allowance, Check, Decided, Outcome, Side, Which, ALIKE_WIDTH, ITEM_WIDTH, TOTALS};
 pub use filter::{Expr, FilterError};
 pub use metadata::{metadata_xml, service_document};
 pub use query::{plan, Plan, QueryError};

@@ -1126,7 +1126,11 @@ async fn two_lists_are_checked_the_way_a_person_reads_them() {
             "billed amount",
             "Difference",
             "agreed rows",
-            "billed rows"
+            "billed rows",
+            "Decision",
+            "Reason",
+            "Decided by",
+            "Decided on"
         ]
     );
     assert_eq!(rows[1][..5], ["<b>X</b>", "Only in billed", "", "40.0", "40.0"]);
@@ -1174,7 +1178,19 @@ async fn presence_alone_can_be_checked_and_numbers_match_text() {
     upload(&site, &bob, &csrf, "scans.csv", b"code,at\n1001.0,1\n7.5,2\n", "scans").await;
     let query = "first=agreed&second=scans&first_item=order&second_item=code";
     let rows = check_rows(&site, &bob, query).await;
-    assert_eq!(rows[0], ["Item", "Result", "agreed rows", "scans rows"]);
+    assert_eq!(
+        rows[0],
+        [
+            "Item",
+            "Result",
+            "agreed rows",
+            "scans rows",
+            "Decision",
+            "Reason",
+            "Decided by",
+            "Decided on"
+        ]
+    );
     assert!(!rows.iter().any(|r| r[0] == "1001"), "{rows:?}");
     assert!(rows.iter().any(|r| r[0] == "7.5" && r[1] == "Only in scans"));
     let page = get(&site, &format!("/check?{query}"), Some(&bob)).await.body;
@@ -1231,6 +1247,174 @@ async fn a_check_shows_only_what_the_person_may_see() {
     assert!(!get(&site, "/check", Some(&bob)).await.body.contains("Weekly"));
 }
 
+/// The value the page's tick box for `item` sends.
+fn tick_of(page: &str, item: &str) -> String {
+    let end = format!(" {item}\"");
+    let at = page.find(&end).unwrap_or_else(|| panic!("no tick box for {item}"));
+    let start = page[..at].rfind("value=\"").unwrap() + 7;
+    page[start..at + end.len() - 1].to_string()
+}
+
+async fn decide(site: &Site, who: &(String, String), items: &[&str], verdict: &str, reason: &str) -> Reply {
+    let mut fields = vec![
+        ("settings", CHECK),
+        ("show", ""),
+        ("verdict", verdict),
+        ("reason", reason),
+    ];
+    fields.extend(items.iter().map(|item| ("item", *item)));
+    submit(site, &who.0, &who.1, "/check/decide", &fields).await
+}
+
+#[tokio::test]
+async fn a_decision_is_kept_with_its_reason_until_the_figures_change() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let address = format!("/check?{CHECK}");
+    let page = get(&site, &address, Some(&bob.0)).await.body;
+    assert!(page.contains("To look into (6)"));
+    let (a4, small) = (tick_of(&page, "A-4"), tick_of(&page, "1001"));
+    let done = decide(&site, &bob, &[&a4, &small], "accept", "Fuel <b>rise</b>").await;
+    assert_eq!(done.location(), format!("{address}&show=&ok=decided#items"));
+    let page = get(&site, &format!("{address}&show=&ok=decided"), Some(&bob.0))
+        .await
+        .body;
+    assert!(page.contains("Recorded. 4 left to look into."));
+    assert!(page.contains("To look into (4)") && page.contains("Accepted (2)"));
+    assert!(
+        !page.contains("different 7.000000000e1"),
+        "decided items leave the list"
+    );
+    let accepted = get(&site, &format!("{address}&show=accepted"), Some(&bob.0)).await.body;
+    assert!(accepted.contains("Accepted</strong>: Fuel &lt;b&gt;rise&lt;/b&gt;") && accepted.contains("bob, 20"));
+    assert!(!accepted.contains("Accepted before"));
+
+    // Disputing one of them changes only that one, and the first decision stays readable.
+    decide(&site, &bob, &[&a4], "dispute", "Not in the contract").await;
+    let disputed = get(&site, &format!("{address}&show=disputed"), Some(&bob.0)).await.body;
+    assert!(disputed.contains("Disputed (1)") && disputed.contains("Accepted (1)"));
+    assert!(disputed.contains("come to <strong>+12.5</strong>"));
+    assert!(disputed.contains("Earlier (1)") && disputed.contains("70 in agreed, 82.5 in billed"));
+    let rows = check_rows(&site, &bob.0, &format!("{CHECK}&show=disputed")).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1][7..10], ["Disputed", "Not in the contract", "bob"]);
+    assert_eq!(
+        check_rows(&site, &bob.0, CHECK).await.len(),
+        7,
+        "the whole list has them all"
+    );
+
+    // Another charge for A-4: the item is open again, with what was thought before.
+    let newer = String::from_utf8(BILLED.to_vec())
+        .unwrap()
+        .replace("A-4,82.5", "A-4,85");
+    let (at, seen) = propose(&site, &bob.0, &bob.1, "billed", newer.as_bytes()).await;
+    let used = submit(&site, &bob.0, &bob.1, &at, &[("seen", &seen)]).await;
+    assert_eq!(used.status, StatusCode::SEE_OTHER);
+    let page = get(&site, &address, Some(&bob.0)).await.body;
+    assert!(page.contains("To look into (5)"));
+    assert!(page.contains("Disputed before") && page.contains("It was 70 in agreed, 82.5 in billed."));
+    // What was ticked before the change is refused, and nothing typed is lost.
+    let late = decide(&site, &bob, &[&a4], "accept", "Agreed by phone").await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+    assert!(late.body.contains("The figures changed") && late.body.contains("value=\"Agreed by phone\""));
+    assert!(late.body.contains("To look into (5)"));
+}
+
+#[tokio::test]
+async fn asking_is_not_deciding() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let address = format!("/check?{CHECK}");
+    let page = get(&site, &address, Some(&bob.0)).await.body;
+    let a4 = tick_of(&page, "A-4");
+    decide(&site, &bob, &[&a4], "accept", "Fine").await;
+    decide(&site, &bob, &[&a4], "ask", "Who agreed this?").await;
+    let page = get(&site, &address, Some(&bob.0)).await.body;
+    assert!(page.contains("To look into (6)") && page.contains("Asked</strong>: Who agreed this?"));
+    // Reasons are offered again, and every item on the page can be ticked at once.
+    assert!(page.contains("<option value=\"Fine\">"));
+    let all = get(&site, &format!("{address}&tick=all"), Some(&bob.0)).await.body;
+    assert_eq!(
+        all.matches("type=\"checkbox\"").count(),
+        5,
+        "not the row without an item"
+    );
+    assert_eq!(all.matches(" checked").count(), 5);
+}
+
+#[tokio::test]
+async fn decisions_need_items_a_verdict_and_a_reason() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let page = get(&site, &format!("/check?{CHECK}"), Some(&bob.0)).await.body;
+    let a4 = tick_of(&page, "A-4");
+    let forged = a4.replace("8.25", "7.25");
+    let agreeing = "agree 1.000000000e2 1.000000000e2 A-1";
+    let many: Vec<String> = (0..101).map(|n| format!("first   {n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let long = "x".repeat(301);
+    for (items, verdict, reason, why) in [
+        (&[][..], "accept", "ok", "Tick at least one item"),
+        (&[a4.as_str()][..], "", "ok", "Choose accept"),
+        (&[a4.as_str()][..], "accept", "  ", "Say why"),
+        (&[a4.as_str()][..], "accept", long.as_str(), "Say why"),
+        (&[forged.as_str()][..], "accept", "ok", "The figures changed"),
+        (&[agreeing][..], "accept", "ok", "The figures changed"),
+        (&["first 1 1 nothing"][..], "accept", "ok", "The figures changed"),
+        (&[""][..], "accept", "ok", "The figures changed"),
+        (&many[..], "accept", "ok", "up to 100 items"),
+    ] {
+        let refused = decide(&site, &bob, items, verdict, reason).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{why}");
+        assert!(refused.body.contains(why), "{why}");
+        assert!(refused.body.contains("To look into (6)"));
+    }
+    // What was ticked stays ticked, so only what was missing is typed.
+    let refused = decide(&site, &bob, &[&a4], "dispute", "").await.body;
+    assert_eq!(refused.matches(" checked").count(), 2, "the item and the verdict");
+}
+
+#[tokio::test]
+async fn decisions_are_seen_by_everyone_who_may_see_both_lists_and_nobody_else() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let address = format!("/check?{CHECK}&show=disputed");
+    let page = get(&site, &format!("/check?{CHECK}"), Some(&bob.0)).await.body;
+    let a4 = tick_of(&page, "A-4");
+    decide(&site, &bob, &[&a4], "dispute", "Secret terms").await;
+    site.state.accounts.create("cat", USER_PASSWORD, Role::User).unwrap();
+    let cat_id = account_id(&site, "cat").to_string();
+    let cat = sign_in(&site, "cat", USER_PASSWORD).await;
+    submit(&site, &bob.0, &bob.1, "/datasets/agreed/share", &[("account", &cat_id)]).await;
+    let hidden = get(&site, &address, Some(&cat.0)).await;
+    assert!(!hidden.body.contains("Secret terms"));
+    let refused = decide(&site, &cat, &[&a4], "accept", "Mine now").await;
+    assert_eq!(refused.location(), "/check?error=check-gone");
+    let forged = decide(&site, &(bob.0.clone(), "wrong".into()), &[&a4], "accept", "x").await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    assert_eq!(site.state.accounts.curation_count("agreed").unwrap()[4], 1);
+
+    submit(&site, &bob.0, &bob.1, "/datasets/billed/share", &[("account", &cat_id)]).await;
+    assert!(get(&site, &address, Some(&cat.0)).await.body.contains("Secret terms"));
+    decide(&site, &cat, &[&a4], "accept", "Settled").await;
+    let accepted = get(&site, &format!("/check?{CHECK}&show=accepted"), Some(&bob.0))
+        .await
+        .body;
+    assert!(accepted.contains("Settled") && accepted.contains("cat, 20") && accepted.contains("Secret terms"));
+
+    // Another comparison of the same lists has its own decisions.
+    let presence = "first=agreed&second=billed&first_item=order&second_item=order";
+    let other = get(&site, &format!("/check?{presence}"), Some(&bob.0)).await.body;
+    assert!(!other.contains("Settled"));
+
+    // A later dataset of the same name does not inherit them.
+    submit(&site, &bob.0, &bob.1, "/datasets/billed/delete", &[("confirm", "yes")]).await;
+    upload(&site, &cat.0, &cat.1, "billed.csv", BILLED, "billed").await;
+    let fresh = get(&site, &format!("/check?{CHECK}"), Some(&cat.0)).await.body;
+    assert!(fresh.contains("To look into (6)") && !fresh.contains("Secret terms"));
+}
+
 #[tokio::test]
 async fn choices_that_make_no_check_are_explained() {
     let site = site(false, 100);
@@ -1273,11 +1457,11 @@ const NEWER_STOCK: &[u8] = b"item,units\nnut,25\npin,30\n<b>cap</b>,5\n";
 /// its address, and what the page says was compared.
 async fn proposed(site: &Site, bob: &str, csrf: &str) -> (String, String) {
     upload(site, bob, csrf, "stock.csv", STOCK, "stock").await;
-    propose(site, bob, csrf, NEWER_STOCK).await
+    propose(site, bob, csrf, "stock", NEWER_STOCK).await
 }
 
-async fn propose(site: &Site, cookie: &str, csrf: &str, bytes: &[u8]) -> (String, String) {
-    let drafted = upload_for(site, cookie, csrf, "stock", "week2.csv", bytes).await;
+async fn propose(site: &Site, cookie: &str, csrf: &str, dataset: &str, bytes: &[u8]) -> (String, String) {
+    let drafted = upload_for(site, cookie, csrf, dataset, "week2.csv", bytes).await;
     let at = drafted.location().to_string();
     let page = get(site, &at, Some(cookie)).await.body;
     let seen = page
@@ -1371,7 +1555,7 @@ async fn a_new_version_shows_its_difference_and_keeps_everything_built_on_the_da
     .await;
 
     // One version before is kept, no more; deleting leaves nothing.
-    let (at, seen) = propose(&site, &bob, &csrf, b"item,units\nnut,1\n").await;
+    let (at, seen) = propose(&site, &bob, &csrf, "stock", b"item,units\nnut,1\n").await;
     submit(&site, &bob, &csrf, &at, &[("seen", &seen)]).await;
     assert_eq!(stock_total(&site).await, 1.0);
     assert_eq!(upload_files(&site), 2);
@@ -1384,7 +1568,7 @@ async fn only_what_was_shown_can_be_approved() {
     let site = site(false, 100);
     let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
     let (first, seen) = proposed(&site, &bob, &csrf).await;
-    let (second, _) = propose(&site, &bob, &csrf, b"item,units\nnut,1\n").await;
+    let (second, _) = propose(&site, &bob, &csrf, "stock", b"item,units\nnut,1\n").await;
     submit(&site, &bob, &csrf, &first, &[("seen", &seen)]).await;
     // The second was compared with data that is not there any more.
     let refused = submit(&site, &bob, &csrf, &second, &[("seen", &seen)]).await;
@@ -1611,7 +1795,7 @@ async fn views_cannot_be_saved_on_data_a_person_may_not_read() {
     assert_eq!(answers[0], answers[1], "a hidden dataset looks like a missing one");
     assert_eq!(
         site.state.accounts.curation_count("private_plan").unwrap(),
-        [0, 0, 0, 0]
+        [0, 0, 0, 0, 0]
     );
     // Signed out, there is nothing to save to.
     let out = post(
@@ -1622,7 +1806,7 @@ async fn views_cannot_be_saved_on_data_a_person_may_not_read() {
     )
     .await;
     assert_ne!(out.status, StatusCode::OK);
-    assert_eq!(site.state.accounts.curation_count("sales").unwrap(), [0, 0, 0, 0]);
+    assert_eq!(site.state.accounts.curation_count("sales").unwrap(), [0, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -5471,7 +5655,7 @@ async fn a_preview_lists_the_change_and_applying_makes_it_live_and_saves_it() {
     assert!(shown.body.contains("Removes link of_item"), "{}", shown.body);
     assert!(
         shown.body.contains(
-            "Removes the joined dataset sales_with_many, with its 1 description, 0 verified questions, 0 watches and 0 saved views"
+            "Removes the joined dataset sales_with_many, with its 1 description, 0 verified questions, 0 watches, 0 saved views and 0 decisions"
         ),
         "{}",
         shown.body
@@ -5488,7 +5672,7 @@ async fn a_preview_lists_the_change_and_applying_makes_it_live_and_saves_it() {
     assert!(site.state.engine.dataset("sales_with_many").is_none());
     assert_eq!(
         site.state.accounts.curation_count("sales_with_many").unwrap(),
-        [0, 0, 0, 0]
+        [0, 0, 0, 0, 0]
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), SALE_AND_ITEM);
 }
@@ -5649,7 +5833,7 @@ async fn a_remade_join_loses_what_described_its_old_data_and_files_keep_lf() {
     let sent = recipe.replace('\n', "\r\n");
     let (shown, digest) = preview(&site, &ada, &csrf, &sent).await;
     assert!(
-        shown.body.contains("Makes the joined dataset sales_with_many again, from its new link, removing its 1 description, 0 verified questions, 0 watches and 0 saved views"),
+        shown.body.contains("Makes the joined dataset sales_with_many again, from its new link, removing its 1 description, 0 verified questions, 0 watches, 0 saved views and 0 decisions"),
         "{}",
         shown.body
     );
@@ -5664,7 +5848,7 @@ async fn a_remade_join_loses_what_described_its_old_data_and_files_keep_lf() {
     assert_eq!(applied.status, StatusCode::SEE_OTHER, "{}", applied.body);
     assert_eq!(
         site.state.accounts.curation_count("sales_with_many").unwrap(),
-        [0, 0, 0, 0]
+        [0, 0, 0, 0, 0]
     );
     let saved = std::fs::read_to_string(site.state.model_path.clone().unwrap()).unwrap();
     assert!(!saved.contains('\r'));

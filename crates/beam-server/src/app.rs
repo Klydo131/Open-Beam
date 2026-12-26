@@ -233,6 +233,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/check", get(crate::check::show))
         .route("/check/excel", get(crate::check::excel))
         .route("/check/csv", get(crate::check::csv))
+        .route("/check/decide", post(crate::check::decide))
         .route("/check/save", post(crate::check::save))
         .route("/check/{id}/remove", post(crate::check::remove))
         .route("/data/combine", get(crate::combine::form).post(crate::combine::combine))

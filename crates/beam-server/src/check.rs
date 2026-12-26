@@ -5,11 +5,13 @@
 //! The page does what people do by hand with VLOOKUP and a calculator, and
 //! shows its working: which items differ, and how those differences add up
 //! to the difference between the two totals. Deciding what each one means
-//! stays with the person. A check is described by its address, so it can be
+//! stays with the person; what they decide, and why, is kept and shown the
+//! next time, to everyone who may see both lists. A check is described by its address, so it can be
 //! saved and opened again on newer data; every step reads the datasets the
 //! person may see at that moment.
 
 use crate::app::AppState;
+use crate::auth::Signed;
 use crate::catalog;
 use crate::chart::format_number;
 use crate::export::{self, About, Kind, EXPORT_LIMIT};
@@ -18,13 +20,14 @@ use crate::web::{check_csrf, layout, message_page, notice, page, redirect, requi
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use beam_accounts::{Account, AccountError, SavedView, MAX_VIEW_NAME_CHARS};
-use beam_odata::{plan_check, Allowance, Check, EdmType, EntitySet, Outcome, Property, Side};
+use beam_accounts::{Account, AccountError, Checked, Decision, SavedView, Standing, Verdict};
+use beam_accounts::{MAX_REASON_CHARS, MAX_VIEW_NAME_CHARS};
+use beam_odata::{plan_check, Allowance, Check, Decided, EdmType, EntitySet, Outcome, Property, Side, Which};
 use beam_odata::{ALIKE_WIDTH, ITEM_WIDTH, TOTALS};
 use maud::{html, Markup};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 type App = State<Arc<AppState>>;
@@ -38,7 +41,37 @@ const PAIRS: u64 = 12;
 /// dataset's name. No dataset can have it.
 const SAVED_UNDER: &str = "";
 
-const PROBLEMS: [Outcome; 3] = [Outcome::Different, Outcome::OnlyFirst, Outcome::OnlySecond];
+/// Earlier decisions shown for one item, and reasons offered again.
+const EARLIER: usize = 5;
+const REASONS: usize = 10;
+/// Longest item a decision can be kept about, in bytes.
+const MAX_KEY: usize = 500;
+
+/// What `show` in the address asks for.
+fn which(code: &str) -> Option<Which> {
+    match code {
+        "accepted" => Some(Which::Accepted),
+        "disputed" => Some(Which::Disputed),
+        code => Outcome::parse(code).map(Which::With),
+    }
+}
+
+fn code(which: Which) -> &'static str {
+    match which {
+        Which::Accepted => "accepted",
+        Which::Disputed => "disputed",
+        Which::With(outcome) => outcome.code(),
+        Which::Open | Which::Problems => "",
+    }
+}
+
+fn past(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Accept => "Accepted",
+        Verdict::Dispute => "Disputed",
+        Verdict::Ask => "Asked",
+    }
+}
 
 /// A check fully chosen, with names as the datasets spell them.
 struct Chosen {
@@ -131,7 +164,7 @@ fn read(state: &AppState, account: &Account, choices: &Choices) -> (Step, Option
 }
 
 impl Chosen {
-    fn plan(&self) -> Option<Check> {
+    fn plan(&self, history: &History) -> Option<Check> {
         let side = |set, item, amount| Side { set, item, amount };
         let (a, b) = match &self.amounts {
             Some((a, b)) => (Some(a.as_str()), Some(b.as_str())),
@@ -141,8 +174,36 @@ impl Chosen {
             side(&self.first, &self.items.0, a),
             side(&self.second, &self.items.1, b),
             self.allowance,
+            &history.standing(),
         )
         .ok()
+    }
+
+    /// The columns compared: what a decision is about, besides the item.
+    fn basis(&self) -> String {
+        let (a, b) = self.amounts.clone().unwrap_or_default();
+        form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([&self.items.0, &self.items.1, &a, &b].map(|name| ("c", name)))
+            .finish()
+    }
+
+    fn checked<'a>(&'a self, basis: &'a str) -> Checked<'a> {
+        Checked {
+            first: &self.first.name,
+            second: &self.second.name,
+            basis,
+        }
+    }
+
+    /// How an item stood, in words: `70 in agreed, 82.5 in billed`.
+    fn stood(&self, on: &Standing) -> String {
+        let (a, b) = (&self.first.name, &self.second.name);
+        match on.amounts {
+            [Some(x), Some(y)] => format!("{} in {a}, {} in {b}", format_number(x), format_number(y)),
+            [Some(x), None] => format!("{} in {a}, none in {b}", format_number(x)),
+            [None, Some(y)] => format!("none in {a}, {} in {b}", format_number(y)),
+            [None, None] => Outcome::parse(&on.outcome).map_or(String::new(), |o| self.words(o).to_lowercase()),
+        }
     }
 
     /// The check as an address, always written the same way.
@@ -191,6 +252,48 @@ impl Chosen {
     }
 }
 
+/// Every decision on a check, the newest first.
+struct History(Vec<Decision>);
+
+impl History {
+    fn of(state: &AppState, check: &Chosen) -> Result<Self, AccountError> {
+        Ok(Self(state.accounts.decisions(check.checked(&check.basis()))?))
+    }
+
+    /// The last word on each item, where it was a decision and not a question.
+    fn standing(&self) -> Vec<Decided> {
+        let mut seen = HashSet::new();
+        self.0
+            .iter()
+            .filter(|d| seen.insert(&d.on.item) && d.verdict != Verdict::Ask)
+            .filter_map(|d| {
+                Some(Decided {
+                    key: d.on.item.clone(),
+                    outcome: Outcome::parse(&d.on.outcome)?,
+                    amounts: d.on.amounts,
+                    disputed: d.verdict == Verdict::Dispute,
+                })
+            })
+            .collect()
+    }
+
+    /// By item, the newest first.
+    fn by_item(&self) -> HashMap<&str, Vec<&Decision>> {
+        let mut out: HashMap<&str, Vec<&Decision>> = HashMap::new();
+        for decision in &self.0 {
+            out.entry(&decision.on.item).or_default().push(decision);
+        }
+        out
+    }
+
+    /// Reasons given lately, to give again in the same words.
+    fn reasons(&self) -> Vec<&str> {
+        let mut seen = HashSet::new();
+        let reasons = self.0.iter().map(|d| d.reason.as_str());
+        reasons.filter(|reason| seen.insert(*reason)).take(REASONS).collect()
+    }
+}
+
 struct Item {
     name: Option<String>,
     outcome: Outcome,
@@ -199,6 +302,20 @@ struct Item {
     difference: f64,
     /// The value exactly as each list holds it, when it holds only one.
     raw: [Option<String>; 2],
+    /// What it is matched by; none for rows without an item.
+    key: Option<String>,
+    /// A decision about it was made on these same figures.
+    stands: bool,
+}
+
+impl Item {
+    /// The item and the figures shown, sent back with a decision so that it
+    /// is never recorded against figures the person did not see.
+    fn token(&self) -> Option<String> {
+        let key = self.key.as_ref().filter(|key| key.len() <= MAX_KEY)?;
+        let [a, b] = self.amounts.map(|v| v.map_or(String::new(), |v| format!("{v:.9e}")));
+        Some(format!("{} {a} {b} {key}", self.outcome.code()))
+    }
 }
 
 fn item(row: Vec<Value>) -> Option<Item> {
@@ -211,6 +328,8 @@ fn item(row: Vec<Value>) -> Option<Item> {
         amounts: [number(4), number(5)],
         difference: number(6)?,
         raw: [text(7), text(8)],
+        key: text(9),
+        stands: row[10].is_string(),
     })
 }
 
@@ -227,17 +346,12 @@ fn failed(failure: QueryFailure) -> &'static str {
     }
 }
 
-async fn items(
-    state: &Arc<AppState>,
-    plan: &Check,
-    outcomes: &[Outcome],
-    limit: u64,
-) -> Result<Vec<Item>, QueryFailure> {
-    let rows = feed::run(state, plan.items(outcomes, limit), &plan.params, ITEM_WIDTH).await?;
+async fn items(state: &Arc<AppState>, plan: &Check, which: Which, limit: u64) -> Result<Vec<Item>, QueryFailure> {
+    let rows = feed::run(state, plan.items(which, limit), &plan.params, ITEM_WIDTH).await?;
     Ok(rows.into_iter().filter_map(item).collect())
 }
 
-async fn answer(state: &Arc<AppState>, plan: &Check, outcomes: &[Outcome]) -> Result<Found, QueryFailure> {
+async fn answer(state: &Arc<AppState>, plan: &Check, which: Which) -> Result<Found, QueryFailure> {
     let rows = feed::run(state, plan.totals(), &plan.params, TOTALS).await?;
     let mut totals = [0.0; TOTALS];
     for (slot, value) in totals.iter_mut().zip(rows.first().ok_or(QueryFailure::Internal)?) {
@@ -254,7 +368,7 @@ async fn answer(state: &Arc<AppState>, plan: &Check, outcomes: &[Outcome]) -> Re
     };
     Ok(Found {
         totals,
-        items: items(state, plan, outcomes, LISTED).await?,
+        items: items(state, plan, which, LISTED).await?,
         alike,
     })
 }
@@ -276,19 +390,11 @@ fn rows_of(set: &EntitySet, column: &str, value: &str) -> String {
     format!("/datasets/{}?{}", set.name, link.finish())
 }
 
-fn result(check: &Chosen, found: &Found, shown: Option<Outcome>) -> Markup {
-    let [different, only_first, only_second, agree, total_first, gone, added, moved, allowed, total_second, many_first, many_second, blank_first, blank_second] =
+fn result(check: &Chosen, found: &Found) -> Markup {
+    let [different, only_first, only_second, agree, total_first, gone, added, moved, allowed, total_second, many_first, many_second, blank_first, blank_second, ..] =
         found.totals;
     let (first, second) = (&check.first.name, &check.second.name);
-    let settings = check.settings();
-    let count = |o: Outcome| match o {
-        Outcome::Different => different,
-        Outcome::OnlyFirst => only_first,
-        Outcome::OnlySecond => only_second,
-        Outcome::Agree => agree,
-    };
     let problems = different + only_first + only_second;
-    let listed = shown.map_or(problems, count);
     let amounts = check.amounts.is_some();
     html! {
         section #result {
@@ -332,48 +438,180 @@ fn result(check: &Chosen, found: &Found, shown: Option<Outcome>) -> Markup {
                 }
             }
         }
-        section {
-            h2.section { "Items" }
-            nav.saved-views aria-label="Which items to show" {
-                a.quiet href={ "/check?" (settings) "#result" } aria-current=[shown.is_none().then_some("true")] { "To look into (" (format_number(problems)) ")" }
-                @for outcome in Outcome::ALL.into_iter().filter(|o| count(*o) > 0.0) {
-                    a.quiet href={ "/check?" (settings) "&show=" (outcome.code()) "#result" } aria-current=[(shown == Some(outcome)).then_some("true")] { (check.words(outcome)) " (" (format_number(count(outcome))) ")" }
-                }
+    }
+}
+
+/// What the person sent with a decision that could not be recorded, to be
+/// put right without typing it again.
+struct Entered {
+    tokens: Vec<String>,
+    verdict: String,
+    reason: String,
+    problem: String,
+}
+
+/// The items, what was decided about them, and the form to decide.
+fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &str) -> Markup {
+    let [different, only_first, only_second, agree, .., accepted, disputed, disputed_sum] = found.totals;
+    let problems = different + only_first + only_second;
+    let open = problems - accepted - disputed;
+    let count = |which: Which| match which {
+        Which::Open => open,
+        Which::Accepted => accepted,
+        Which::Disputed => disputed,
+        Which::Problems => problems,
+        Which::With(Outcome::Different) => different,
+        Which::With(Outcome::OnlyFirst) => only_first,
+        Which::With(Outcome::OnlySecond) => only_second,
+        Which::With(Outcome::Agree) => agree,
+    };
+    let words = |which: Which| match which {
+        Which::Open => "To look into".to_string(),
+        Which::Accepted => "Accepted".into(),
+        Which::Disputed => "Disputed".into(),
+        Which::Problems => "All that do not agree".into(),
+        Which::With(outcome) => check.words(outcome),
+    };
+    let amounts = check.amounts.is_some();
+    let settings = check.settings();
+    let shown = view.shown;
+    let here = format!("{settings}&show={}", code(shown));
+    let earlier = history.by_item();
+    let entered = view.entered;
+    let ticked: HashSet<&str> = entered.map_or(HashSet::new(), |e| e.tokens.iter().map(|t| key_of(t)).collect());
+    let can_decide = shown != Which::With(Outcome::Agree) && found.items.iter().any(|i| i.token().is_some());
+    let table = html! {
+        div.tablewrap.rows tabindex="0" role="region" aria-label="Items" {
+            table {
+                thead { tr {
+                    th scope="col" { "Item" } th scope="col" { "Result" }
+                    @if amounts {
+                        th.num scope="col" { (check.first.name) } th.num scope="col" { (check.second.name) } th.num scope="col" { "Difference" }
+                    } @else {
+                        th.num scope="col" { "Rows in " (check.first.name) } th.num scope="col" { "Rows in " (check.second.name) }
+                    }
+                    th scope="col" { "Decision" }
+                } }
+                tbody { @for item in &found.items { tr {
+                    th scope="row" {
+                        @let name = html! { @match &item.name { Some(name) => (crate::chart::shorten(name, 60)), None => span.muted { "empty" } } };
+                        @match item.token().filter(|_| can_decide) {
+                            Some(token) => label.choice {
+                                input type="checkbox" name="item" value=(token) checked[view.all || ticked.contains(key_of(&token))];
+                                span { (name) }
+                            },
+                            None => (name),
+                        }
+                    }
+                    td { (check.words(item.outcome)) }
+                    @for (i, (set, column)) in [(&check.first, &check.items.0), (&check.second, &check.items.1)].into_iter().enumerate() {
+                        td.num { (cell(item, i, amounts, set, column)) }
+                    }
+                    @if amounts { td.num { strong { (signed_number(item.difference)) } } }
+                    td.decision { @if let Some(all) = item.key.as_deref().and_then(|key| earlier.get(key)) { (decided(check, item, all)) } }
+                } } }
             }
-            @if found.items.is_empty() {
-                p.hint { "None." }
-            } @else {
-                @if listed > LISTED as f64 {
-                    p.hint { "The first " (LISTED) @if amounts { ", largest difference first" } ". The download has them all." }
-                }
-                div.tablewrap tabindex="0" role="region" aria-label="Items" {
-                    table {
-                        thead { tr {
-                            th scope="col" { "Item" } th scope="col" { "Result" }
-                            @if amounts {
-                                th.num scope="col" { (first) } th.num scope="col" { (second) } th.num scope="col" { "Difference" }
-                            } @else {
-                                th.num scope="col" { "Rows in " (first) } th.num scope="col" { "Rows in " (second) }
-                            }
-                        } }
-                        tbody { @for item in &found.items { tr {
-                            th scope="row" { @match &item.name { Some(name) => (crate::chart::shorten(name, 60)), None => span.muted { "empty" } } }
-                            td { (check.words(item.outcome)) }
-                            @for (i, (set, column)) in [(&check.first, &check.items.0), (&check.second, &check.items.1)].into_iter().enumerate() {
-                                td.num { (cell(item, i, amounts, set, column)) }
-                            }
-                            @if amounts { td.num { strong { (signed_number(item.difference)) } } }
-                        } } }
+        }
+    };
+    html! {
+        section #items {
+            h2.section { "Items" }
+            @if view.recorded { p.notice.ok role="status" { "Recorded. " @if open == 0.0 { "Every difference has a decision." } @else { (format_number(open)) " left to look into." } } }
+            nav.saved-views aria-label="Which items to show" {
+                @for which in [Which::Open, Which::Accepted, Which::Disputed].into_iter().chain(Outcome::ALL.map(Which::With)) {
+                    @if which == Which::Open || which == shown || count(which) > 0.0 {
+                        a.quiet href={ "/check?" (settings) @if which != Which::Open { "&show=" (code(which)) } "#items" } aria-current=[(shown == which).then_some("true")] { (words(which)) " (" (format_number(count(which))) ")" }
                     }
                 }
             }
-            div.actions {
-                a.button.quiet href={ "/check/excel?" (settings) } { "Download Excel" }
-                a.button.quiet href={ "/check/csv?" (settings) } { "Download CSV" }
+            @if shown == Which::Disputed && amounts && disputed > 0.0 { p.hint { "The disputed differences come to " strong { (signed_number(disputed_sum)) } "." } }
+            @if found.items.is_empty() {
+                p.hint { "None." }
+            } @else {
+                @if count(shown) > LISTED as f64 {
+                    p.hint { "The first " (LISTED) @if amounts { ", largest difference first" } ". The download has them all." }
+                }
+                @if can_decide {
+                    form method="post" action="/check/decide" {
+                        input type="hidden" name="csrf" value=(csrf);
+                        input type="hidden" name="settings" value=(settings);
+                        input type="hidden" name="show" value=(code(shown));
+                        p.hint {
+                            "Tick the items one decision covers, then " a href="#decide" { "decide below" } ". "
+                            @if view.all { a href={ "/check?" (here) "#items" } { "Untick all" } }
+                            @else { a href={ "/check?" (here) "&tick=all#items" } { "Tick all shown" } }
+                        }
+                        (table)
+                        (decide_form(history, entered))
+                    }
+                } @else {
+                    (table)
+                }
             }
-            p.hint { "Downloads hold every item that does not agree, to work through or send on." @if amounts { " A difference is " (second) " less " (first) "." } }
+            div.actions.after {
+                a.button.quiet href={ "/check/excel?" (here) } { "Download Excel" }
+                a.button.quiet href={ "/check/csv?" (here) } { "Download CSV" }
+            }
+            p.hint {
+                @if shown == Which::Open { "Downloads hold every item that does not agree" } @else { "Downloads hold the items under “" (words(shown)) "”" }
+                ", with decisions, reasons and names. Read one before you send it to the other party."
+                @if amounts { " A difference is " (check.second.name) " less " (check.first.name) "." }
+            }
         }
     }
+}
+
+fn decide_form(history: &History, entered: Option<&Entered>) -> Markup {
+    let verdict = entered.map_or("", |e| e.verdict.as_str());
+    html! {
+        div.decide #decide {
+            @if let Some(entered) = entered { p.notice.error #decide-problem role="alert" { (entered.problem) } }
+            fieldset {
+                legend { "Decision" }
+                @for (value, means) in [
+                    (Verdict::Accept, "Accept: the difference is fine"),
+                    (Verdict::Dispute, "Dispute: the other side has to correct it"),
+                    (Verdict::Ask, "Ask: someone has to find out"),
+                ] {
+                    label.choice { input type="radio" name="verdict" value=(value.as_str()) required checked[verdict == value.as_str()]; span { (means) } }
+                }
+            }
+            label for="reason" { "Why" }
+            input #reason name="reason" list="reasons" required maxlength=(MAX_REASON_CHARS) autocomplete="off"
+                value=(entered.map_or("", |e| e.reason.as_str())) autofocus[entered.is_some()]
+                aria-describedby={ @if entered.is_some() { "decide-problem " } "reason-hint" };
+            datalist #reasons { @for reason in history.reasons() { option value=(reason) {} } }
+            p.hint #reason-hint { "Everyone who may see both lists sees the decision, the reason and your name, now and the next time the item comes up." }
+            div.actions { button type="submit" { "Record decision" } }
+        }
+    }
+}
+
+/// What was decided about an item, the latest first.
+fn decided(check: &Chosen, item: &Item, all: &[&Decision]) -> Markup {
+    let who = |d: &Decision| {
+        let day = d.at.get(..10).unwrap_or(&d.at);
+        html! { span.muted.who { @if let Some(by) = &d.by { (by) ", " } (day) } }
+    };
+    let Some((latest, before)) = all.split_first() else {
+        return html! {};
+    };
+    let stale = !item.stands && latest.verdict != Verdict::Ask;
+    html! {
+        strong { (past(latest.verdict)) @if stale { " before" } } ": " (latest.reason) " " (who(latest))
+        @if stale { br; span.muted { "It was " (check.stood(&latest.on)) "." } }
+        @if !before.is_empty() {
+            details {
+                summary { "Earlier (" (before.len()) ")" }
+                ul.plain { @for d in before.iter().take(EARLIER) { li { (past(d.verdict)) ": " (d.reason) " " (who(d)) br; span.muted { (check.stood(&d.on)) } } } }
+            }
+        }
+    }
+}
+
+/// The item a form's token is about.
+fn key_of(token: &str) -> &str {
+    token.splitn(4, ' ').nth(3).unwrap_or("")
 }
 
 /// One list's side of an item: the amount, or how many rows, leading to
@@ -517,24 +755,40 @@ fn save_or_remove(saved: &[SavedView], here: &str, csrf: &str) -> Markup {
 }
 
 pub async fn show(State(state): App, Query(choices): Query<Choices>, headers: HeaderMap) -> Response {
-    let signed = match require_signed_in(&state, &headers) {
-        Ok(signed) => signed,
-        Err(response) => return response,
-    };
+    match require_signed_in(&state, &headers) {
+        Ok(signed) => render(&state, &signed, &choices, None).await,
+        Err(response) => response,
+    }
+}
+
+/// How the items are shown.
+struct View<'a> {
+    shown: Which,
+    /// Tick every item listed.
+    all: bool,
+    /// A decision was just recorded.
+    recorded: bool,
+    entered: Option<&'a Entered>,
+}
+
+async fn render(state: &Arc<AppState>, signed: &Signed, choices: &Choices, entered: Option<&Entered>) -> Response {
     let account = &signed.session.account;
-    let (step, mut problem) = read(&state, account, &choices);
-    let mut status = if problem.is_some() {
+    let (step, mut problem) = read(state, account, choices);
+    let mut status = if problem.is_some() || entered.is_some() {
         StatusCode::BAD_REQUEST
     } else {
         StatusCode::OK
     };
-    let shown = Outcome::parse(chosen(&choices, "show"));
+    let shown = which(chosen(choices, "show")).unwrap_or(Which::Open);
     let mut found = None;
     if let Step::Ready(check) = &step {
-        let outcomes = shown.map_or(PROBLEMS.to_vec(), |o| vec![o]);
-        let answered = match check.plan() {
-            Some(plan) => answer(&state, &plan, &outcomes).await,
-            None => Err(QueryFailure::Rejected),
+        let answered = match History::of(state, check) {
+            Ok(history) => match check.plan(&history) {
+                Some(plan) => answer(state, &plan, shown).await.map(|found| (found, history)),
+                None => Err(QueryFailure::Rejected),
+            },
+            // Never a list that looks undecided because it could not look.
+            Err(_) => Err(QueryFailure::Internal),
         };
         match answered {
             Ok(answered) => found = Some(answered),
@@ -545,7 +799,7 @@ pub async fn show(State(state): App, Query(choices): Query<Choices>, headers: He
         }
     }
     let saved = state.accounts.views(account.id, SAVED_UNDER).unwrap_or_default();
-    let names: Vec<String> = catalog::visible(&state, account)
+    let names: Vec<String> = catalog::visible(state, account)
         .into_iter()
         .map(|e| e.set.name)
         .collect();
@@ -558,17 +812,23 @@ pub async fn show(State(state): App, Query(choices): Query<Choices>, headers: He
     let steps = html! {
         form.panel.narrow method="get" action="/check" {
             h2 { "1. Choose the two lists" }
-            (select("first", "First, such as what was agreed or ordered", &names, chosen(&choices, "first"), "Choose…", true))
-            (select("second", "Second, such as what was billed or received", &names, chosen(&choices, "second"), "Choose…", true))
+            (select("first", "First, such as what was agreed or ordered", &names, chosen(choices, "first"), "Choose…", true))
+            (select("second", "Second, such as what was billed or received", &names, chosen(choices, "second"), "Choose…", true))
             div.actions { button.quiet[lists.is_some()] type="submit" { "Continue" } }
         }
-        @if let Some((first, second)) = lists { (columns_form(first, second, &choices, found.is_some())) }
+        @if let Some((first, second)) = lists { (columns_form(first, second, choices, found.is_some())) }
+    };
+    let view = View {
+        shown,
+        all: chosen(choices, "tick") == "all",
+        recorded: chosen(choices, "ok") == "decided" && entered.is_none(),
+        entered,
     };
     let body = html! {
         p.crumbs { a href="/" { "Datasets" } " / Check two lists" }
         h1 { "Check two lists" }
         p.lead { "Find what is missing or different between two lists, such as an invoice and the agreed prices, a delivery and its order, or a stock count and the system." }
-        (notice(&choices))
+        (notice(choices))
         @if let Some(problem) = &problem { p.notice.error role="alert" { (problem) } }
         (saved_list(&saved, &here))
         (crate::learn::spot("check", "choose the two lists, then Continue."))
@@ -577,17 +837,18 @@ pub async fn show(State(state): App, Query(choices): Query<Choices>, headers: He
                 p { "You need two datasets to check, one for each list." }
                 a.button href="/data/new" { "Add data" }
             }
-        } @else if let (Step::Ready(check), Some(found)) = (&step, &found) {
+        } @else if let (Step::Ready(check), Some((found, history))) = (&step, &found) {
             p { strong { (check.first.name) } " against " strong { (check.second.name) } ", matching " (check.items.0) " with " (check.items.1)
                 @if let Some((a, b)) = &check.amounts { ", comparing " (a) " with " (b) @if !check.allow.is_empty() { ", allowing " (check.allow) } } "." }
-            (result(check, found, shown))
+            (result(check, found))
+            (list(check, found, history, &view, &signed.session.csrf))
             (save_or_remove(&saved, &here, &signed.session.csrf))
             details.panel { summary { "Change this check" } (steps) }
         } @else {
             (steps)
         }
     };
-    page(status, layout("Check two lists", Some(&signed), body))
+    page(status, layout("Check two lists", Some(signed), body))
 }
 
 pub async fn excel(state: App, choices: Query<Choices>, headers: HeaderMap) -> Response {
@@ -607,17 +868,21 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
     let (Step::Ready(check), _) = read(&state, &signed.session.account, &choices) else {
         return refuse(StatusCode::BAD_REQUEST, "Choose the lists and columns to check first.");
     };
-    let Some(plan) = check.plan() else {
+    let Ok(history) = History::of(&state, &check) else {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, failed(QueryFailure::Internal));
+    };
+    let Some(plan) = check.plan(&history) else {
         return refuse(StatusCode::BAD_REQUEST, "These columns cannot be checked.");
     };
-    let found = match items(&state, &plan, &PROBLEMS, EXPORT_LIMIT + 1).await {
+    let shown = which(chosen(&choices, "show")).unwrap_or(Which::Problems);
+    let found = match items(&state, &plan, shown, EXPORT_LIMIT + 1).await {
         Ok(found) => found,
         Err(failure) => return refuse(StatusCode::SERVICE_UNAVAILABLE, failed(failure)),
     };
     if found.len() as u64 > EXPORT_LIMIT {
         return refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Downloads hold up to 100,000 rows, and more items than that do not agree. Check that the two columns name the same thing.",
+            "Downloads hold up to 100,000 rows, and there are more items than that. Check that the two columns name the same thing.",
         );
     }
     let column = |name: String, edm| Property { name, edm };
@@ -637,6 +902,8 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
         column(format!("{first} rows"), EdmType::Double),
         column(format!("{second} rows"), EdmType::Double),
     ]);
+    columns.extend(["Decision", "Reason", "Decided by", "Decided on"].map(|name| column(name.into(), EdmType::String)));
+    let earlier = history.by_item();
     let rows: Vec<Vec<Value>> = found
         .into_iter()
         .map(|item| {
@@ -645,6 +912,24 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
                 row.extend([item.amounts[0].into(), item.amounts[1].into(), item.difference.into()]);
             }
             row.extend(item.rows.map(|n| Value::from(n as u64)));
+            let latest = item.key.as_deref().and_then(|key| earlier.get(key)?.first());
+            row.extend(match latest {
+                Some(d) => {
+                    let before = if item.stands || d.verdict == Verdict::Ask {
+                        ""
+                    } else {
+                        " before, on other figures"
+                    };
+                    let decision = format!("{}{before}", past(d.verdict));
+                    [
+                        decision.into(),
+                        d.reason.clone().into(),
+                        d.by.clone().into(),
+                        d.at.clone().into(),
+                    ]
+                }
+                None => [const { Value::Null }; 4],
+            });
             row
         })
         .collect();
@@ -665,13 +950,111 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
     let about = About {
         dataset: format!("{first} and {second}"),
         description: Some(check.described()),
-        filter: Some("items that do not agree".into()),
+        filter: Some(match shown {
+            Which::Problems | Which::Open => "items that do not agree".into(),
+            Which::Accepted => "items accepted".into(),
+            Which::Disputed => "items disputed".into(),
+            Which::With(outcome) => check.words(outcome).to_lowercase(),
+        }),
         sort: None,
         made_at: export::made_at(),
         as_of: (!ages.is_empty()).then(|| ages.join("; ")),
         meanings: vec![("Difference".into(), format!("{second} less {first}"))],
     };
     export::download(kind, "check", columns, rows, about).await
+}
+
+/// Records one decision about the items ticked. The figures are read again
+/// here, never taken from the form.
+pub async fn decide(State(state): App, headers: HeaderMap, Form(fields): Form<Vec<(String, String)>>) -> Response {
+    let signed = match require_signed_in(&state, &headers) {
+        Ok(signed) => signed,
+        Err(response) => return response,
+    };
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or("", |(_, v)| v.as_str())
+    };
+    if let Err(response) = check_csrf(&signed, field("csrf")) {
+        return response;
+    }
+    let account = &signed.session.account;
+    let mut choices: Choices = form_urlencoded::parse(field("settings").as_bytes())
+        .into_owned()
+        .collect();
+    let (Step::Ready(check), _) = read(&state, account, &choices) else {
+        return redirect("/check?error=check-gone");
+    };
+    let shown = which(field("show")).unwrap_or(Which::Open);
+    choices.insert("show".into(), code(shown).into());
+    let mut entered = Entered {
+        tokens: fields
+            .iter()
+            .filter(|(key, _)| key == "item")
+            .map(|(_, v)| v.clone())
+            .collect(),
+        verdict: field("verdict").into(),
+        reason: field("reason").into(),
+        problem: String::new(),
+    };
+    match record(&state, &check, &entered, account).await {
+        Ok(()) => redirect(&format!(
+            "/check?{}&show={}&ok=decided#items",
+            check.settings(),
+            code(shown)
+        )),
+        Err(problem) => {
+            entered.problem = problem;
+            render(&state, &signed, &choices, Some(&entered)).await
+        }
+    }
+}
+
+async fn record(state: &Arc<AppState>, check: &Chosen, entered: &Entered, by: &Account) -> Result<(), String> {
+    let keys: HashSet<&str> = entered.tokens.iter().map(|token| key_of(token)).collect();
+    if keys.is_empty() {
+        return Err("Tick at least one item. Nothing was recorded.".into());
+    }
+    if keys.len() as u64 > LISTED {
+        return Err(format!(
+            "Decide on up to {LISTED} items at a time. Nothing was recorded."
+        ));
+    }
+    let verdict = Verdict::parse(&entered.verdict).ok_or("Choose accept, dispute or ask. Nothing was recorded.")?;
+    let busy = |_| "The lists could not be read just now, so nothing was recorded. Try again in a moment.".to_string();
+    let plan = check
+        .plan(&History(Vec::new()))
+        .ok_or("These columns cannot be checked.")?;
+    let (sql, params) = plan.named(&keys.iter().copied().collect::<Vec<_>>());
+    let rows = feed::run(state, sql, &params, ITEM_WIDTH).await.map_err(busy)?;
+    let now: Vec<Item> = rows.into_iter().filter_map(item).collect();
+    let seen: HashSet<&str> = entered.tokens.iter().map(String::as_str).collect();
+    let same = |item: &Item| item.outcome != Outcome::Agree && item.token().is_some_and(|t| seen.contains(t.as_str()));
+    if now.len() != keys.len() || !now.iter().all(same) {
+        return Err("The figures changed while you were deciding, so nothing was recorded. They are up to date here: look again, then record.".into());
+    }
+    let items: Vec<Standing> = now
+        .into_iter()
+        .filter_map(|item| {
+            Some(Standing {
+                item: item.key?,
+                outcome: item.outcome.code().into(),
+                amounts: item.amounts,
+            })
+        })
+        .collect();
+    let recorded = state
+        .accounts
+        .decide(check.checked(&check.basis()), &items, verdict, &entered.reason, by.id);
+    recorded.map_err(|e| match e {
+        AccountError::InvalidText => format!("Say why, in up to {MAX_REASON_CHARS} characters. Nothing was recorded."),
+        AccountError::TooMany(_) => {
+            "This check already holds the most decisions it can, so nothing was recorded.".into()
+        }
+        _ => "The decision could not be saved. Nothing was recorded.".into(),
+    })
 }
 
 #[derive(Deserialize)]

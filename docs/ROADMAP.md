@@ -33,6 +33,8 @@ Milestones are ordered. Each one should leave the project usable on its own.
       total moves, approve it, go back if it was wrong
 - [x] Check two lists against each other: what is missing or different, and why
       the totals differ; save the check for next time
+- [x] Record what was decided about each difference, by whom and why, and show it
+      again when the item comes back
 - [x] Share and stop sharing dataset by dataset; delete your own datasets
 - [x] Download the current view as Excel or CSV; Google Sheets import guidance
 - [x] Basic and Advanced modes in Settings; profile name and team

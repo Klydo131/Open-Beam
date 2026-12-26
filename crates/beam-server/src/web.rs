@@ -293,6 +293,9 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
             "That check was not saved. Give it a name of up to {} characters.",
             beam_accounts::MAX_VIEW_NAME_CHARS
         )),
+        Some("check-gone") => {
+            Some("That check no longer works, so nothing was recorded. A list or a column may be gone.".into())
+        }
         Some("checks-full") => Some(AccountError::TooMany("saved checks").to_string()),
         Some("views-full") => Some(AccountError::TooMany("saved views").to_string()),
         Some(_) => Some("That did not work. Please try again.".to_string()),

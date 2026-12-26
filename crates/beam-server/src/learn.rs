@@ -241,7 +241,7 @@ const LESSONS: &[Lesson] = &[
         steps: &[
             "On the Datasets page, choose Check two lists, then the two lists.",
             "Say which column names the item and which amounts should be equal.",
-            "Work through what is missing or different, or download it.",
+            "Tick what you looked into, choose, and say why. It is remembered.",
         ],
         picture: &["Agreed", "Billed", "Check"],
         point: 2,
