@@ -88,7 +88,7 @@ fn coordinate(value: f64) -> String {
     format!("{value:.1}")
 }
 
-fn shorten(label: &str, max_chars: usize) -> String {
+pub(crate) fn shorten(label: &str, max_chars: usize) -> String {
     if label.chars().count() <= max_chars {
         label.to_string()
     } else {

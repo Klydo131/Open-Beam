@@ -233,6 +233,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/data/combine", get(crate::combine::form).post(crate::combine::combine))
         .route("/data/drafts/{id}", get(review::review))
         .route("/data/drafts/{id}/save", post(review::save))
+        .route(
+            "/data/drafts/{id}/update/{name}",
+            get(crate::versions::proposal).post(crate::versions::approve),
+        )
+        .route("/datasets/{name}/versions", get(crate::versions::versions))
+        .route("/datasets/{name}/versions/swap", post(crate::versions::swap))
         .route("/data/drafts/{id}/discard", post(review::discard))
         .route(
             "/data",

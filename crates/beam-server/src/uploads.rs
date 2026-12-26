@@ -268,7 +268,9 @@ fn random_file_name(extension: &str) -> Result<String, &'static str> {
 
 // ------------------------------------------------------------------ pages
 
-fn upload_page(signed: &Signed, state: &AppState, error: Option<&str>) -> Response {
+/// The page for choosing a file; `update` names the dataset it is meant to
+/// become the new version of, if any.
+fn upload_page(signed: &Signed, state: &AppState, update: &str, error: Option<&str>) -> Response {
     let limit_mb = state.max_upload_bytes / (1024 * 1024);
     let status = if error.is_some() {
         StatusCode::BAD_REQUEST
@@ -276,19 +278,31 @@ fn upload_page(signed: &Signed, state: &AppState, error: Option<&str>) -> Respon
         StatusCode::OK
     };
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / Add data" }
-        h1 { "Add data" }
+        p.crumbs { a href="/" { "Datasets" } @if !update.is_empty() { " / " a href={ "/datasets/" (update) } { (update) } } " / " (if update.is_empty() { "Add data" } else { "Update" }) }
+        h1 { @if update.is_empty() { "Add data" } @else { "Update " (update) } }
         @if let Some(error) = error { p.notice.error role="alert" { (error) } }
-        (crate::learn::spot("add", "choose a CSV, Excel or Parquet file, then check the preview."))
+        @if update.is_empty() { (crate::learn::spot("add", "choose a CSV, Excel or Parquet file, then check the preview.")) }
         section.panel.narrow {
             form method="post" action="/data" enctype="multipart/form-data" {
                 input type="hidden" name="csrf" value=(signed.session.csrf);
-                label for="file" { "File" }
+                @if !update.is_empty() { input type="hidden" name="for" value=(update); }
+                label for="file" { (if update.is_empty() { "File" } else { "New file" }) }
                 input #file name="file" type="file" required accept=".csv,.tsv,.txt,.xlsx,.parquet";
                 p.hint { "CSV, Excel (.xlsx, first sheet) or Parquet, up to " (limit_mb) " MB. The first row should hold the column names." }
-                button type="submit" { "Upload and review" }
+                button type="submit" { (if update.is_empty() { "Upload and review" } else { "Upload and compare" }) }
             }
         }
+        @if !update.is_empty() {
+            section.panel.narrow {
+                h2 { "What happens next" }
+                ol {
+                    li { "You see which rows are new, gone or changed, and what that does to each total." }
+                    li { "Only when you press " strong { "Use this version" } " does anything change." }
+                    li { "Sharing, descriptions, saved views, checked answers and watches stay. You can go back to the version before." }
+                }
+                p.hint { "The new file needs the same column names, in any order." }
+            }
+        } @else {
         section.panel.narrow {
             h2 { "Already added two datasets?" }
             p { a href="/data/combine" { "Combine two datasets" } ": look up columns from one in the other, or stack their rows." }
@@ -302,15 +316,27 @@ fn upload_page(signed: &Signed, state: &AppState, error: Option<&str>) -> Respon
             }
             p.hint { "Once saved, it is visible to you and administrators. Share it from its " strong { "Sharing" } " tab." }
         }
+        }
     };
     page(status, layout("Add data", Some(signed), body))
 }
 
-pub async fn upload_form(State(state): App, headers: HeaderMap) -> Response {
-    match require_signed_in(&state, &headers) {
-        Ok(signed) => upload_page(&signed, &state, None),
-        Err(response) => response,
+pub async fn upload_form(
+    State(state): App,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let signed = match require_signed_in(&state, &headers) {
+        Ok(signed) => signed,
+        Err(response) => return response,
+    };
+    let update = query.get("for").map_or("", String::as_str);
+    if !update.is_empty() {
+        if let Err(response) = managed(&state, &signed, update) {
+            return response;
+        }
     }
+    upload_page(&signed, &state, update, None)
 }
 
 pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multipart) -> Response {
@@ -318,7 +344,7 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
         Ok(signed) => signed,
         Err(response) => return response,
     };
-    let (mut csrf, mut file) = (String::new(), None);
+    let (mut csrf, mut file, mut update) = (String::new(), None, String::new());
     loop {
         match multipart.next_field().await {
             Ok(Some(field)) => {
@@ -328,11 +354,13 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
                     return upload_page(
                         &signed,
                         &state,
+                        &update,
                         Some("That file is too large, or the upload was interrupted."),
                     );
                 };
                 match field_name.as_str() {
                     "csrf" => csrf = String::from_utf8_lossy(&bytes).into_owned(),
+                    "for" => update = String::from_utf8_lossy(&bytes).into_owned(),
                     "file" if bytes.len() > state.max_upload_bytes => {
                         let limit = state.max_upload_bytes / (1024 * 1024);
                         let message = if limit == 0 {
@@ -340,7 +368,7 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
                         } else {
                             format!("That file is larger than {limit} MB.")
                         };
-                        return upload_page(&signed, &state, Some(&message));
+                        return upload_page(&signed, &state, &update, Some(&message));
                     }
                     "file" => file = Some((file_name, bytes)),
                     _ => {}
@@ -351,6 +379,7 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
                 return upload_page(
                     &signed,
                     &state,
+                    &update,
                     Some("That file is too large, or the upload was interrupted."),
                 )
             }
@@ -359,12 +388,17 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
     if let Err(response) = check_csrf(&signed, &csrf) {
         return response;
     }
+    if !update.is_empty() {
+        if let Err(response) = managed(&state, &signed, &update) {
+            return response;
+        }
+    }
     let Some((file_name, bytes)) = file else {
-        return upload_page(&signed, &state, Some("Choose a file to add."));
+        return upload_page(&signed, &state, &update, Some("Choose a file to add."));
     };
     let kind = match kind_of(&file_name, &bytes) {
         Ok(kind) => kind,
-        Err(message) => return upload_page(&signed, &state, Some(message)),
+        Err(message) => return upload_page(&signed, &state, &update, Some(message)),
     };
     let owner = signed.session.account.id;
     let worker = state.clone();
@@ -372,8 +406,9 @@ pub async fn upload(State(state): App, headers: HeaderMap, mut multipart: Multip
         .await
         .unwrap_or(Err("Could not add that file. Please try again."));
     match stored {
-        Ok(draft) => redirect(&format!("/data/drafts/{draft}")),
-        Err(message) => upload_page(&signed, &state, Some(message)),
+        Ok(draft) if update.is_empty() => redirect(&format!("/data/drafts/{draft}")),
+        Ok(draft) => redirect(&format!("/data/drafts/{draft}/update/{update}")),
+        Err(message) => upload_page(&signed, &state, &update, Some(message)),
     }
 }
 
@@ -480,7 +515,7 @@ pub fn unused_name(state: &AppState, wanted: &str) -> Option<String> {
 // ---------------------------------------------------------------- sharing
 
 /// The dataset, if `signed` may manage it; otherwise the page to show instead.
-fn managed(state: &AppState, signed: &Signed, name: &str) -> Result<Entry, Response> {
+pub fn managed(state: &AppState, signed: &Signed, name: &str) -> Result<Entry, Response> {
     let not_found = || {
         message_page(
             StatusCode::NOT_FOUND,
@@ -507,7 +542,7 @@ fn managed(state: &AppState, signed: &Signed, name: &str) -> Result<Entry, Respo
         return Err(message_page(
             StatusCode::FORBIDDEN,
             "Not your dataset",
-            "Only the person who added this dataset, or an administrator, can change who sees it.",
+            "Only the person who added this dataset, or an administrator, can change it or who sees it.",
         ));
     }
     Ok(entry)
@@ -548,6 +583,7 @@ pub async fn sharing(
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::Share, &[], true))
         (notice(&query))
+        (crate::versions::panel(upload, csrf))
         section.panel.narrow {
             h2 { "Who can see this dataset" }
             ul.people {
@@ -731,12 +767,20 @@ pub async fn delete(
             "The dataset could not be deleted.",
         );
     }
-    if let Some(dir) = state.engine.upload_dir() {
-        if let Err(e) = std::fs::remove_file(dir.join(&upload.file)) {
-            eprintln!("could not remove {}: {e}", upload.file);
-        }
+    remove_file(&state, &upload.file);
+    if let Some((file, _)) = &upload.previous {
+        remove_file(&state, file);
     }
     redirect("/?ok=deleted")
+}
+
+/// Deletes a file from the upload directory that nothing uses any more.
+pub fn remove_file(state: &AppState, file: &str) {
+    if let Some(dir) = state.engine.upload_dir() {
+        if let Err(e) = std::fs::remove_file(dir.join(file)) {
+            eprintln!("could not remove {file}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -685,7 +685,7 @@ fn openapi_document() -> Value {
                     "filter": { "type": ["string", "null"] },
                     "rows_counted": { "type": "number" },
                     "computed_at": { "type": "string", "format": "date-time" },
-                    "data_as_of": { "type": ["string", "null"], "format": "date-time", "description": "When the file behind the dataset was last changed; the oldest, if there are several. Null for uploads." },
+                    "data_as_of": { "type": ["string", "null"], "format": "date-time", "description": "When the file behind the dataset was last changed; the oldest, if there are several. For an upload, when this version was added." },
                 } },
             },
         },

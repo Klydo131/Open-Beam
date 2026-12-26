@@ -46,9 +46,39 @@ default; an administrator can change this with `max_upload_mb` in
 `beam.toml`.
 
 Open Beam stores its own copy of the file. Changing the original afterwards
-does not change the dataset; add the new version as a new dataset.
+does not change the dataset until you [update it](#update-it-with-a-new-file).
 
 ![The Add data page with a file chosen](../images/screens/add-data.png)
+
+## Update it with a new file
+
+When next week's file arrives, update the dataset instead of adding another.
+Its name, sharing, descriptions, saved views, checked answers and watches
+stay, and so do the Excel and Power BI files that read it.
+
+1. Open the dataset and select **Update data**. (Adding the file the usual way
+   works too: the review page offers **Compare with** when the columns match.)
+2. Choose the file and select **Upload and compare**.
+3. See what would change before anything does:
+   - how many rows are new, gone or changed;
+   - **Why the totals move**: each total now and after, split into the rows
+     gone, the rows added and the rows changed. The parts always add up;
+   - the first changed rows, old value beside new.
+4. Select **Use this version**, or **Not now** to leave things as they are.
+
+Rows are matched by a column that is never empty or repeated in either file,
+such as an order number. If several could do, Open Beam picks the one that
+leaves most values as they were, and you can choose another. If none can, a
+row that was edited counts as one gone and one added, and the page says so.
+
+The new file needs the same column names, in any order, and the same kind of
+values in each. It is tidied the way you chose for the first one. A column
+of text stays text, even when every new value looks like a number.
+
+The version before is kept. On the **Sharing** tab, **Compare the two** shows
+what changed and **Use the other version** goes back; pressing it again
+returns to the newer one. Only one other version is kept, and only you and
+administrators can see it.
 
 ## Make one table from two
 

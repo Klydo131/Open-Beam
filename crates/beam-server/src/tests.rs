@@ -1007,7 +1007,7 @@ async fn a_changed_file_is_served_everywhere_with_its_date() {
         (&about["data_as_of"], &about["data_problem"]),
         (&json!(new), &Value::Null)
     );
-    // An upload never changes, so it has no date to give.
+    // An upload has the date it was added.
     assert!(!get(&site, "/datasets/members", Some(&bob))
         .await
         .body
@@ -1067,6 +1067,209 @@ async fn the_model_is_checked_again_after_its_data_changes() {
     assert_eq!(rows(crate::model::checks(&site.state, &model).await), 4.0);
     replace_file(&site, "sales.csv", NEWER_SALES).await;
     assert_eq!(rows(crate::model::checks(&site.state, &model).await), 1.0);
+}
+
+const STOCK: &[u8] = b"item,units\nbolt,10\nnut,20\npin,30\n";
+const NEWER_STOCK: &[u8] = b"item,units\nnut,25\npin,30\n<b>cap</b>,5\n";
+
+/// Bob's dataset `stock`, and a newer file for it waiting to be approved:
+/// its address, and what the page says was compared.
+async fn proposed(site: &Site, bob: &str, csrf: &str) -> (String, String) {
+    upload(site, bob, csrf, "stock.csv", STOCK, "stock").await;
+    propose(site, bob, csrf, NEWER_STOCK).await
+}
+
+async fn propose(site: &Site, cookie: &str, csrf: &str, bytes: &[u8]) -> (String, String) {
+    let drafted = upload_for(site, cookie, csrf, "stock", "week2.csv", bytes).await;
+    let at = drafted.location().to_string();
+    let page = get(site, &at, Some(cookie)).await.body;
+    let seen = page
+        .split("name=\"seen\" value=\"")
+        .nth(1)
+        .map(|rest| rest.split('"').next().unwrap().to_string());
+    (at, seen.unwrap_or_else(|| panic!("{page}")))
+}
+
+async fn stock_total(site: &Site) -> f64 {
+    let pairs = [("measure", "units"), ("aggregate", "sum"), ("group", "item")];
+    let query: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let answer = feed(site, &format!("/api/v1/datasets/stock/summary?{}", query.join("&")))
+        .await
+        .json();
+    let groups = answer["groups"].as_array().unwrap_or_else(|| panic!("{answer}"));
+    groups.iter().map(|g| g["value"].as_f64().unwrap()).sum()
+}
+
+#[tokio::test]
+async fn a_new_version_shows_its_difference_and_keeps_everything_built_on_the_dataset() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let (at, seen) = proposed(&site, &bob, &csrf).await;
+    site.state.accounts.create("cat", USER_PASSWORD, Role::User).unwrap();
+    let cat = account_id(&site, "cat").to_string();
+    submit(&site, &bob, &csrf, "/datasets/stock/share", &[("account", &cat)]).await;
+    let note = [("description", "What is on the shelf.")];
+    submit(&site, &bob, &csrf, "/datasets/stock/about", &note).await;
+
+    // The page says what would change; looking changes nothing.
+    let page = get(&site, &at, Some(&bob)).await.body;
+    assert!(page.contains("Why the totals move"));
+    let row = page.split("<th scope=\"row\">units</th>").nth(1).unwrap();
+    let cells: Vec<&str> = row
+        .split("</tr>")
+        .next()
+        .unwrap()
+        .split("<td class=\"num\">")
+        .skip(1)
+        .map(|c| c.trim_end_matches("</td>"))
+        .collect();
+    assert_eq!(cells, ["60", "−10", "+5", "+5", "<strong>60</strong>"]);
+    assert!(page.contains("<option value=\"item\" selected>item</option>"));
+    assert_eq!(
+        get(&site, "/datasets/stock", Some(&bob))
+            .await
+            .body
+            .matches("bolt")
+            .count(),
+        1
+    );
+    // The ordinary review page offers the same comparison.
+    let review = get(&site, at.split("/update").next().unwrap(), Some(&bob)).await.body;
+    assert!(review.contains("Compare with stock"));
+
+    let done = submit(&site, &bob, &csrf, &at, &[("seen", &seen)]).await;
+    assert_eq!(done.location(), "/datasets/stock?ok=updated");
+    let shown = get(&site, done.location(), Some(&bob)).await.body;
+    assert!(shown.contains("&lt;b&gt;cap&lt;/b&gt;") && !shown.contains("bolt"));
+    let (cat, _) = sign_in(&site, "cat", USER_PASSWORD).await;
+    let about = get(&site, "/datasets/stock/about", Some(&cat)).await;
+    assert!(
+        about.body.contains("What is on the shelf."),
+        "still shared and described"
+    );
+
+    // What changed stays to be seen, by whoever manages it, and can be undone.
+    let versions = get(&site, "/datasets/stock/versions", Some(&bob)).await.body;
+    assert!(versions.contains(">−10<") && versions.contains("The newer one is in use."));
+    let forbidden = get(&site, "/datasets/stock/versions", Some(&cat)).await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert!(!forbidden.body.contains("bolt"));
+    for (gone, there) in [("cap&lt;/b", "bolt"), ("bolt", "cap&lt;/b")] {
+        submit(&site, &bob, &csrf, "/datasets/stock/versions/swap", &[]).await;
+        let page = get(&site, "/datasets/stock", Some(&bob)).await.body;
+        assert!(page.contains(there) && !page.contains(gone));
+    }
+
+    // The same file again would only cost the version to go back to.
+    let same = upload_for(&site, &bob, &csrf, "stock", "again.csv", NEWER_STOCK).await;
+    let page = get(&site, same.location(), Some(&bob)).await.body;
+    assert!(page.contains("There is nothing to update.") && !page.contains("name=\"seen\""));
+    submit(
+        &site,
+        &bob,
+        &csrf,
+        &format!("{}/discard", same.location().split("/update").next().unwrap()),
+        &[],
+    )
+    .await;
+
+    // One version before is kept, no more; deleting leaves nothing.
+    let (at, seen) = propose(&site, &bob, &csrf, b"item,units\nnut,1\n").await;
+    submit(&site, &bob, &csrf, &at, &[("seen", &seen)]).await;
+    assert_eq!(stock_total(&site).await, 1.0);
+    assert_eq!(upload_files(&site), 2);
+    submit(&site, &bob, &csrf, "/datasets/stock/delete", &[("confirm", "yes")]).await;
+    assert_eq!(upload_files(&site), 0);
+}
+
+#[tokio::test]
+async fn only_what_was_shown_can_be_approved() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let (first, seen) = proposed(&site, &bob, &csrf).await;
+    let (second, _) = propose(&site, &bob, &csrf, b"item,units\nnut,1\n").await;
+    submit(&site, &bob, &csrf, &first, &[("seen", &seen)]).await;
+    // The second was compared with data that is not there any more.
+    let refused = submit(&site, &bob, &csrf, &second, &[("seen", &seen)]).await;
+    assert_eq!(refused.location(), format!("{second}?changed=1"));
+    assert_eq!(stock_total(&site).await, 60.0);
+    assert!(get(&site, refused.location(), Some(&bob))
+        .await
+        .body
+        .contains("was updated while you were looking"));
+    // Pressed twice, the first is done once.
+    let again = submit(&site, &bob, &csrf, &first, &[("seen", &seen)]).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(stock_total(&site).await, 60.0);
+}
+
+#[tokio::test]
+async fn only_whoever_manages_a_dataset_can_update_it() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let (at, seen) = proposed(&site, &bob, &csrf).await;
+    let no_token = submit(&site, &bob, "wrong", &at, &[("seen", &seen)]).await;
+    assert_eq!(no_token.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(&site, &at, None).await.status, StatusCode::SEE_OTHER);
+
+    // Cat may read stock, and has a draft, but it is not Cat's to change.
+    site.state.accounts.create("cat", USER_PASSWORD, Role::User).unwrap();
+    let id = account_id(&site, "cat").to_string();
+    submit(&site, &bob, &csrf, "/datasets/stock/share", &[("account", &id)]).await;
+    let (cat, cat_csrf) = sign_in(&site, "cat", USER_PASSWORD).await;
+    let own = upload_draft(&site, &cat, &cat_csrf, "x.csv", NEWER_STOCK).await;
+    assert!(!get(&site, own.location(), Some(&cat))
+        .await
+        .body
+        .contains("Compare with"));
+    let theirs = format!("{}/update/stock", own.location());
+    for (uri, status) in [(&at, StatusCode::NOT_FOUND), (&theirs, StatusCode::FORBIDDEN)] {
+        assert_eq!(get(&site, uri, Some(&cat)).await.status, status);
+        let sent = submit(&site, &cat, &cat_csrf, uri, &[("seen", &seen)]).await;
+        assert_eq!(sent.status, status);
+    }
+    let swap = submit(&site, &cat, &cat_csrf, "/datasets/stock/versions/swap", &[]).await;
+    assert_eq!(swap.status, StatusCode::FORBIDDEN);
+    let files = upload_files(&site);
+    for (dataset, status) in [
+        ("stock", StatusCode::FORBIDDEN),
+        ("sales", StatusCode::FORBIDDEN),
+        ("none", StatusCode::NOT_FOUND),
+    ] {
+        let sent = upload_for(&site, &cat, &cat_csrf, dataset, "x.csv", NEWER_STOCK).await;
+        assert_eq!(sent.status, status, "{dataset}");
+        let form = get(&site, &format!("/data/new?for={dataset}"), Some(&cat)).await;
+        assert_eq!(form.status, status, "{dataset}");
+    }
+    assert_eq!(upload_files(&site), files, "a refused file is not stored");
+    assert_eq!(stock_total(&site).await, 60.0);
+    assert!(get(&site, "/datasets/stock", Some(&bob))
+        .await
+        .body
+        .contains("Update data"));
+    assert!(!get(&site, "/datasets/stock", Some(&cat))
+        .await
+        .body
+        .contains("Update data"));
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_fit_says_why_and_offers_a_way_on() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(&site, &bob, &csrf, "stock.csv", STOCK, "stock").await;
+    let drafted = upload_for(&site, &bob, &csrf, "stock", "w.csv", b"item,<i>x</i>\nnut,1\n").await;
+    let page = get(&site, drafted.location(), Some(&bob)).await;
+    assert_eq!(page.status, StatusCode::BAD_REQUEST);
+    assert!(page
+        .body
+        .contains("Missing from the new file: units. Only in the new file: _i_x__i_."));
+    assert!(page.body.contains("/data/new?for=stock") && !page.body.contains("Use this version"));
+    // Sent anyway, it changes nothing.
+    let seen = site.state.engine.version("stock");
+    let sent = submit(&site, &bob, &csrf, drafted.location(), &[("seen", &seen)]).await;
+    assert_eq!(sent.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(stock_total(&site).await, 60.0);
 }
 
 #[tokio::test]
@@ -1668,10 +1871,18 @@ async fn upload(site: &Site, cookie: &str, csrf: &str, file_name: &str, bytes: &
 
 /// Sends a multipart form, as a browser does for a file upload.
 async fn upload_draft(site: &Site, cookie: &str, csrf: &str, file_name: &str, bytes: &[u8]) -> Reply {
+    upload_for(site, cookie, csrf, "", file_name, bytes).await
+}
+
+/// The same, meant as the new version of the dataset `update`.
+async fn upload_for(site: &Site, cookie: &str, csrf: &str, update: &str, file_name: &str, bytes: &[u8]) -> Reply {
     let boundary = "----beamtestboundary";
     let mut body = Vec::new();
     body.extend_from_slice(
         format!("--{boundary}\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n{csrf}\r\n").as_bytes(),
+    );
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"for\"\r\n\r\n{update}\r\n").as_bytes(),
     );
     body.extend_from_slice(
         format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),

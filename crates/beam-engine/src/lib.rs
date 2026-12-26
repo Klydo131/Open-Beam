@@ -15,10 +15,12 @@ use std::sync::{Mutex, RwLock};
 pub mod read_as;
 mod reload;
 mod runtime;
+mod versions;
 pub use read_as::{ReadAs, Suggestion};
 pub use reload::{Freshness, Reloaded};
 use runtime::{parse_size, Gate, Metrics};
 pub use runtime::{Limits, Outcome, SlowQuery, Stats, LATENCY_BUCKETS_MS};
+pub use versions::{ChangedRow, Comparison, Total};
 
 /// Bumped whenever the shape of cached files changes, so old ones are rebuilt.
 const CACHE_VERSION: u32 = 2;
@@ -74,6 +76,10 @@ pub enum EngineError {
     ReservedColumn,
     #[error("the query took longer than the time limit")]
     TimedOut,
+    /// A new version of a dataset has other columns. The message is a
+    /// sentence for the person adding it.
+    #[error("{0}")]
+    Misfit(String),
     #[error("uploads are not enabled")]
     UploadsDisabled,
     /// The query needed more memory than the engine is allowed.
@@ -408,7 +414,7 @@ impl Engine {
         };
         // The slow part: the whole file is read to choose column types.
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
-        let base = Self::upload_base(&conn, &file_path, base, format, cleaning.strict_dates)?;
+        let base = Self::upload_base(&conn, &file_path, base, format, &cleaning)?;
         let created = positioned_source(&conn, &base, cleaning.clone())
             .and_then(|source| create_view(&conn, &spec, &source))
             .and_then(|dataset| {
@@ -420,7 +426,7 @@ impl Engine {
                 dataset.uploaded = true;
                 // A column-store copy makes later reads fast; without one the
                 // file is still read directly, so a failure here only costs speed.
-                let flags = format!("upload|{format:?}|{cleaning:?}");
+                let flags = upload_flags(format, &cleaning);
                 let dir = self.upload_dir.as_deref();
                 let key = spec_path(&spec).and_then(|path| cache_key(path, &flags));
                 if let (Some(dir), Some(key)) = (dir, key) {
@@ -527,7 +533,9 @@ impl Engine {
 
     /// `base` for an uploaded file, as it will be read. A CSV's layout and
     /// column types are worked out once and written into the reader, so no
-    /// later read works them out again. With `strict`, every date column
+    /// later read works them out again. A column that is tidied is read as
+    /// text first, whatever this file's values look like. With
+    /// `strict_dates`, every date column
     /// the reader chose from values not written year first is kept as text:
     /// the reader picks one day/month order for the whole file, from
     /// whichever column happens to settle it, and would apply it silently to
@@ -537,20 +545,22 @@ impl Engine {
         path: &Path,
         base: String,
         format: Format,
-        strict: bool,
+        cleaning: &Cleaning,
     ) -> Result<String, EngineError> {
         if format != Format::Csv {
             return Ok(base);
         }
         let layout = CsvLayout::sniff(conn, path)?;
+        let tidied: Vec<&str> = cleaning.read_as.iter().map(|(name, _)| name.as_str()).collect();
         let dated: Vec<&str> = layout
             .columns
             .iter()
             .filter(|(_, ty)| ty == "DATE" || ty.starts_with("TIMESTAMP"))
             .map(|(name, _)| name.as_str())
+            .filter(|name| !tidied.contains(name))
             .collect();
-        if !strict || dated.is_empty() {
-            return Ok(layout.reader(&[]));
+        if !cleaning.strict_dates || dated.is_empty() {
+            return Ok(layout.reader(&tidied));
         }
         let all: Vec<&str> = layout.columns.iter().map(|(name, _)| name.as_str()).collect();
         let checks: Vec<String> = dated
@@ -568,6 +578,7 @@ impl Engine {
             .zip(counts)
             .filter(|(_, n)| *n > 0)
             .map(|(name, _)| name)
+            .chain(tidied)
             .collect();
         Ok(layout.reader(&text))
     }
@@ -576,8 +587,12 @@ impl Engine {
     /// worked out over every row. See [`read_as`].
     pub fn read_as_suggestions(&self, file: &str, format: Format) -> Result<Vec<Suggestion>, EngineError> {
         let (path, base) = self.upload_source("preview", file, format)?;
+        let strict = Cleaning {
+            strict_dates: true,
+            ..Cleaning::default()
+        };
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).try_clone()?;
-        let base = Self::upload_base(&conn, &path, base, format, true)?;
+        let base = Self::upload_base(&conn, &path, base, format, &strict)?;
         let mut describe = conn.prepare(&format!("DESCRIBE SELECT * FROM {base}"))?;
         let columns: Vec<(String, bool)> = describe
             .query_map([], |row| {
@@ -601,6 +616,10 @@ impl Engine {
     pub fn preview(&self, file: &str, format: Format, limit: usize) -> Result<Preview, EngineError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let (path, base) = self.upload_source("preview", file, format)?;
+        let strict = Cleaning {
+            strict_dates: true,
+            ..Cleaning::default()
+        };
         let file_path = path.clone();
         let name = format!("__preview_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let spec = DatasetSpec {
@@ -623,7 +642,7 @@ impl Engine {
             }
             // As a new upload will be read: dates whose order is not known
             // stay text, to be read once the owner says which.
-            let base = Self::upload_base(&conn, &file_path, base, format, true)?;
+            let base = Self::upload_base(&conn, &file_path, base, format, &strict)?;
             let source = positioned_source(&conn, &base, Cleaning::default())?;
             create_view(&conn, &spec, &source)
         })?;
@@ -1167,6 +1186,11 @@ fn cache_key(path: &Path, extra: &str) -> Option<u64> {
         chunk.hash(&mut hasher);
     }
     Some(hasher.finish())
+}
+
+/// How an upload is read, for the key of its copy.
+fn upload_flags(format: Format, cleaning: &Cleaning) -> String {
+    format!("upload|{format:?}|{cleaning:?}")
 }
 
 /// Writes a column-store copy of `dataset` (as its view now reads it) into

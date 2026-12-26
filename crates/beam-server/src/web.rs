@@ -261,6 +261,8 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
         Some("deleted") => Some("Dataset deleted."),
         Some("contact-added") => Some("Added to your contacts."),
         Some("contact-removed") => Some("Removed from your contacts."),
+        Some("updated") => Some("Updated. The version before is kept under Sharing, in case you need to go back."),
+        Some("swapped") => Some("The other version is in use now."),
         Some("discarded") => Some("Draft discarded."),
         Some("view-saved") => Some("View saved. Find it at the top of this page."),
         Some("view-removed") => Some("View removed. The data is unchanged."),

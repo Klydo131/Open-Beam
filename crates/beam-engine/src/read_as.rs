@@ -29,8 +29,12 @@ pub enum ReadAs {
     DateDayFirst,
     /// "03/04/2024" as 4 March 2024.
     DateMonthFirst,
+    /// Kept as text although this file's values look like something else.
+    /// Never suggested; it keeps a column's kind when a new version comes.
+    Text,
 }
 
+/// The readings that can be suggested.
 pub const ALL: [ReadAs; 6] = [
     ReadAs::NumberPoint,
     ReadAs::NumberComma,
@@ -53,11 +57,12 @@ impl ReadAs {
             ReadAs::PercentComma => "percent_comma",
             ReadAs::DateDayFirst => "date_day_first",
             ReadAs::DateMonthFirst => "date_month_first",
+            ReadAs::Text => "text",
         }
     }
 
     pub fn parse(code: &str) -> Option<Self> {
-        ALL.into_iter().find(|r| r.code() == code)
+        ALL.into_iter().chain([ReadAs::Text]).find(|r| r.code() == code)
     }
 
     /// In words, for the person choosing.
@@ -69,6 +74,7 @@ impl ReadAs {
             ReadAs::PercentComma => "Percentages, with comma decimals (12,5 % is 0.125)",
             ReadAs::DateDayFirst => "Dates, day first (03/04/2024 is 3 April 2024)",
             ReadAs::DateMonthFirst => "Dates, month first (03/04/2024 is 4 March 2024)",
+            ReadAs::Text => "Text",
         }
     }
 
@@ -85,6 +91,7 @@ impl ReadAs {
             ReadAs::PercentPoint => r"[-+]?\d+(\.\d+)?\s*%".to_string(),
             ReadAs::PercentComma => r"[-+]?\d+(,\d+)?\s*%".to_string(),
             ReadAs::DateDayFirst | ReadAs::DateMonthFirst => r"\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}".to_string(),
+            ReadAs::Text => ".*".to_string(),
         }
     }
 
@@ -96,6 +103,7 @@ impl ReadAs {
         let fits = format!("regexp_full_match({t}, '{}')", self.pattern());
         let negative = format!("({t} LIKE '(%' OR {t} LIKE '%-%')");
         let value = match self {
+            ReadAs::Text => return c,
             ReadAs::NumberPoint | ReadAs::NumberComma => {
                 let digits = if self == ReadAs::NumberPoint {
                     format!("regexp_replace({t}, '[^0-9.]', '', 'g')")
@@ -136,6 +144,7 @@ impl ReadAs {
             ReadAs::NumberPoint | ReadAs::NumberComma => 0,
             ReadAs::PercentPoint | ReadAs::PercentComma => 1,
             ReadAs::DateDayFirst | ReadAs::DateMonthFirst => 2,
+            ReadAs::Text => 3,
         }
     }
 }

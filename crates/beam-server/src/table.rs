@@ -584,6 +584,7 @@ pub async fn dataset(
         div.titlebar {
             h1 { (set.name) }
             div.actions {
+                @if can_manage(&signed, &entry) { a.button.quiet href={ "/data/new?for=" (set.name) } { "Update data" } }
                 a.button.quiet href=(with_query(&format!("/datasets/{}/export.csv", set.name), &here)) download { "Download CSV" }
                 a.button href=(with_query(&format!("/datasets/{}/export.xlsx", set.name), &here)) download { "Download Excel" }
             }

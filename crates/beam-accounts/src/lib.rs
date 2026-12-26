@@ -223,6 +223,10 @@ pub struct Upload {
     pub file: String,
     pub created_at: String,
     pub cleaning: Cleaning,
+    /// When the file served now was added (UTC).
+    pub version_at: String,
+    /// The version before, and when it was added.
+    pub previous: Option<(String, String)>,
 }
 
 /// A file someone added but has not yet reviewed and saved. Drafts are not
@@ -268,7 +272,8 @@ pub const TOKEN_PREFIX: &str = "obt_";
 pub const MAX_TOKENS: i64 = 20;
 
 const UPLOAD_COLUMNS: &str =
-    "id, name, owner_id, file, created_at, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates";
+    "id, name, owner_id, file, created_at, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates, \
+     coalesce(version_at, created_at), previous_file, previous_at";
 const DRAFT_COLUMNS: &str = "id, owner_id, file, original_name, created_at, origin";
 
 pub const MAX_PROFILE_CHARS: usize = 64;
@@ -445,6 +450,9 @@ impl Store {
             ("uploads", "drop_duplicate_rows", "INTEGER NOT NULL DEFAULT 0"),
             ("uploads", "read_as", "TEXT NOT NULL DEFAULT ''"),
             ("uploads", "strict_dates", "INTEGER NOT NULL DEFAULT 0"),
+            ("uploads", "version_at", "TEXT"),
+            ("uploads", "previous_file", "TEXT"),
+            ("uploads", "previous_at", "TEXT"),
             ("api_tokens", "expires_at", "TEXT"),
             ("api_tokens", "datasets", "TEXT"),
             ("drafts", "origin", "TEXT"),
@@ -1019,6 +1027,48 @@ impl Store {
         Ok(uploads)
     }
 
+    /// Makes a draft's file the new version of an upload, in one step. Who
+    /// it is shared with, and everything written about it, stays. Returns
+    /// the file that is not kept any more: only one earlier version is.
+    pub fn new_version(&self, draft: i64, upload: i64, cleaning: &Cleaning) -> Result<Option<String>, AccountError> {
+        let mut conn = self.conn();
+        let transaction = conn.transaction()?;
+        let file: String = transaction
+            .query_row("SELECT file FROM drafts WHERE id = ?1", [draft], |row| row.get(0))
+            .optional()?
+            .ok_or(AccountError::UploadNotFound)?;
+        let unkept: Option<String> = transaction
+            .query_row("SELECT previous_file FROM uploads WHERE id = ?1", [upload], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or(AccountError::UploadNotFound)?;
+        transaction.execute(
+            "UPDATE uploads SET previous_file = file, previous_at = coalesce(version_at, created_at),
+                    file = ?2, version_at = datetime('now'), read_as = ?3
+             WHERE id = ?1",
+            params![upload, file, cleaning.read_as_text()],
+        )?;
+        transaction.execute("DELETE FROM drafts WHERE id = ?1", [draft])?;
+        transaction.commit()?;
+        Ok(unkept)
+    }
+
+    /// Swaps an upload's file with the version before it. Doing it twice
+    /// changes nothing.
+    pub fn swap_versions(&self, upload: i64) -> Result<(), AccountError> {
+        let changed = self.conn().execute(
+            "UPDATE uploads SET file = previous_file, version_at = previous_at,
+                    previous_file = file, previous_at = coalesce(version_at, created_at)
+             WHERE id = ?1 AND previous_file IS NOT NULL",
+            [upload],
+        )?;
+        if changed == 0 {
+            return Err(AccountError::UploadNotFound);
+        }
+        Ok(())
+    }
+
     pub fn upload_named(&self, name: &str) -> Result<Option<Upload>, AccountError> {
         Ok(self
             .conn()
@@ -1171,6 +1221,8 @@ fn read_upload(row: &Row<'_>) -> rusqlite::Result<Upload> {
             read_as: Cleaning::read_as_from(&row.get::<_, String>(7)?),
             strict_dates: row.get(8)?,
         },
+        version_at: row.get(9)?,
+        previous: row.get::<_, Option<String>>(10)?.zip(row.get::<_, Option<String>>(11)?),
     })
 }
 
@@ -2254,6 +2306,43 @@ mod tests {
         drop(store);
         // Opening again must not try to add the columns twice.
         assert_eq!(Store::open(&path).unwrap().count().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_new_version_keeps_the_dataset_and_one_file_before_it() {
+        let (store, admin) = store_with_admin();
+        let draft = |file: &str| store.create_draft(admin.id, file, file, None).unwrap().id;
+        let saved = store.save_draft(draft("v1.csv"), "sales", Cleaning::default()).unwrap();
+        assert_eq!((&saved.version_at, &saved.previous), (&saved.created_at, &None));
+        assert!(store.swap_versions(saved.id).is_err(), "nothing to go back to");
+
+        let text = Cleaning {
+            read_as: vec![("code".into(), "text".into())],
+            ..Cleaning::default()
+        };
+        assert_eq!(store.new_version(draft("v2.csv"), saved.id, &text).unwrap(), None);
+        let now = store.upload_named("sales").unwrap().unwrap();
+        assert_eq!((now.id, now.file.as_str()), (saved.id, "v2.csv"));
+        assert_eq!(now.cleaning, text);
+        assert_eq!(now.previous, Some(("v1.csv".into(), saved.version_at.clone())));
+        assert!(store.drafts_of(admin.id).unwrap().is_empty());
+
+        store.swap_versions(saved.id).unwrap();
+        let back = store.upload_named("sales").unwrap().unwrap();
+        assert_eq!((back.file.as_str(), &back.version_at), ("v1.csv", &saved.version_at));
+        assert_eq!(back.previous.unwrap().0, "v2.csv");
+        assert_eq!(
+            store.new_version(draft("v3.csv"), saved.id, &text).unwrap(),
+            Some("v2.csv".into()),
+            "only one earlier version is kept"
+        );
+        assert!(store.new_version(99, saved.id, &text).is_err());
+        assert!(store.new_version(draft("v4.csv"), 99, &text).is_err());
+        assert_eq!(
+            store.drafts_of(admin.id).unwrap().len(),
+            1,
+            "a failed update keeps the draft"
+        );
     }
 
     #[test]

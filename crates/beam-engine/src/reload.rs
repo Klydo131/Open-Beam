@@ -487,6 +487,8 @@ impl Engine {
 
     /// Deletes copies replaced long enough ago that no query still reads them.
     fn delete_retired(&self) {
+        // Not while a copy is being made: it may be one of these, taken up again.
+        let Ok(_adding) = self.adding.try_lock() else { return };
         let limit = Duration::from_millis(self.query_timeout_ms.load(std::sync::atomic::Ordering::Relaxed));
         let age = limit * 2 + Duration::from_secs(60);
         self.retired

@@ -14,10 +14,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// changing.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
 
-/// When the file behind `dataset` was last changed, as served, in RFC 3339.
-/// `None` for uploads, which never change.
+/// When the data of `dataset` is from, in RFC 3339: when the file behind it
+/// was last changed, or, for an upload, when the version served was added.
 pub fn as_of(state: &AppState, dataset: &str) -> Option<String> {
-    state.engine.freshness(dataset).map(|f| stamp(f.changed))
+    match state.engine.freshness(dataset) {
+        Some(fresh) => Some(stamp(fresh.changed)),
+        None => added(state, dataset),
+    }
+}
+
+fn added(state: &AppState, dataset: &str) -> Option<String> {
+    let upload = state.accounts.upload_named(dataset).ok()??;
+    Some(from_store(&upload.version_at))
+}
+
+/// A time as the accounts file keeps it (`2026-05-22 08:00:00`, UTC), in RFC 3339.
+pub fn from_store(time: &str) -> String {
+    format!("{}Z", time.replace(' ', "T"))
 }
 
 fn stamp(time: SystemTime) -> String {
@@ -32,7 +45,11 @@ pub fn readable(rfc3339: &str) -> String {
 /// The line under a dataset's tabs.
 pub fn line(state: &AppState, dataset: &str) -> Markup {
     let Some(fresh) = state.engine.freshness(dataset) else {
-        return html! {};
+        return html! {
+            @if let Some(when) = added(state, dataset) {
+                p.hint { "Data added " time datetime=(when) { (readable(&when)) } }
+            }
+        };
     };
     let when = stamp(fresh.changed);
     html! {

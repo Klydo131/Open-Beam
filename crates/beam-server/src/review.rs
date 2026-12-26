@@ -71,7 +71,7 @@ fn plural(n: u64, one: &str, many: &str) -> String {
 
 /// The draft, if it belongs to `signed`. Anyone else's draft looks missing,
 /// administrators included: a draft has not entered the database yet.
-fn owned_draft(state: &AppState, signed: &Signed, id: i64) -> Result<Draft, Response> {
+pub fn owned_draft(state: &AppState, signed: &Signed, id: i64) -> Result<Draft, Response> {
     match state.accounts.draft(id) {
         Ok(Some(draft)) if draft.owner_id == signed.session.account.id => Ok(draft),
         _ => Err(message_page(
@@ -181,6 +181,7 @@ pub async fn review(
                 span { (if problems { "a few things to look at" } else { "no problems found" }) }
             }
         }
+        (crate::versions::offer(&state, &signed, draft.id, &preview))
         form.panel method="post" action={ "/data/drafts/" (draft.id) "/save" } {
             input type="hidden" name="csrf" value=(csrf);
             h2 { "Checks" }
@@ -396,7 +397,7 @@ struct SaveForm {
 
 #[derive(Deserialize)]
 pub struct CsrfForm {
-    csrf: String,
+    pub csrf: String,
 }
 
 pub async fn discard(

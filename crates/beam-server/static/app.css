@@ -90,7 +90,7 @@ main > section + .panel { margin-top: 1.25rem; }
 .narrow input[type="checkbox"], .narrow input[type="radio"] { width: auto; }
 button { font: inherit; font-weight: 600; cursor: pointer; color: var(--primary-ink); background: var(--primary); border: 1px solid var(--primary); border-radius: 6px; padding: 0.45rem 0.9rem; }
 button:hover { filter: brightness(1.08); }
-.narrow form > button { margin-top: 1.25rem; width: 100%; }
+.narrow form:not(.row) > button { margin-top: 1.25rem; width: 100%; }
 button.quiet, a.quiet { color: var(--text); background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 0.3rem 0.7rem; font-weight: 500; }
 a.quiet:hover, button.quiet:hover { background: var(--raised); text-decoration: none; filter: none; }
 
@@ -121,6 +121,8 @@ th { background: var(--raised); font-weight: 600; position: sticky; top: 0; }
    sideways scroll bar stay in view. Not on small screens, where a box that
    scrolls inside a page that scrolls is hard to get out of. */
 @media screen and (min-width: 40rem) and (min-height: 40rem) { .tablewrap.rows { max-height: 80vh; } }
+/* A row's name stays in view while its values scroll sideways. */
+tbody th { top: auto; left: 0; }
 th a { color: var(--text); }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--raised); }
@@ -139,7 +141,7 @@ td.null { color: var(--muted); }
 .saved-views { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.5rem; margin: 0 0 1rem; color: var(--muted); }
 .saved-views a { padding: 0.15rem 0.7rem; overflow-wrap: anywhere; }
 .saved-views a[aria-current] { border-color: var(--accent); font-weight: 600; }
-.tabs { display: flex; gap: 0.25rem; margin: 0 0 1rem; border-bottom: 1px solid var(--border); }
+.tabs { display: flex; flex-wrap: wrap; gap: 0.25rem; margin: 0 0 1rem; border-bottom: 1px solid var(--border); }
 .tabs + .hint { margin-bottom: 1rem; }
 .tabs a { padding: 0.4rem 0.9rem; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tabs a:hover { color: var(--text); text-decoration: none; }
@@ -172,6 +174,7 @@ th.num { text-align: right; }
 a.button { display: inline-block; font-weight: 600; color: var(--primary-ink); background: var(--primary); border: 1px solid var(--primary); border-radius: 6px; padding: 0.45rem 0.9rem; }
 a.button:hover { text-decoration: none; filter: brightness(1.08); }
 a.button.quiet { color: var(--text); background: transparent; border-color: var(--border); font-weight: 500; }
+h2.section + .hint { margin-bottom: 0.75rem; }
 h2.section { margin: 1.5rem 0 0.75rem; color: var(--muted); font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.04em; }
 .lead { color: var(--muted); max-width: 46rem; }
 .muted { color: var(--muted); }
@@ -194,7 +197,7 @@ input.copy, textarea.copy { width: 100%; font-family: ui-monospace, SFMono-Regul
 @media (max-width: 40rem) { .destinations li { grid-template-columns: 1fr; gap: 0.1rem; } }
 .tablewrap + .pager + .panel, .pager + .panel { margin-top: 1.25rem; }
 .danger { border-color: var(--danger); }
-button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+button.danger { background: var(--danger); border-color: var(--danger); color: var(--bg); }
 input[type="file"] { width: 100%; padding: 0.6rem; border-style: dashed; }
 
 /* Review before saving. */
@@ -207,6 +210,8 @@ input[type="file"] { width: 100%; padding: 0.6rem; border-style: dashed; }
 .stats .warn { border-left: 3px solid var(--accent); }
 .stats .warn strong { color: var(--accent); }
 .finding { border-left: 3px solid var(--accent); padding: 0.25rem 0 0.25rem 0.9rem; margin: 0 0 1rem; }
+.matchby { margin: 0 0 1.25rem; }
+.matchby select { width: auto; }
 .finding p { margin: 0 0 0.25rem; }
 form.panel h2 + .finding, form.panel h2:first-of-type { margin-top: 0; }
 form.panel .hint + h2 { margin-top: 1.5rem; }
