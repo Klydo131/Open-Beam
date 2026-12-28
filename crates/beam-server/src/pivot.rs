@@ -18,7 +18,7 @@ use crate::feed;
 use crate::table::{self, filter_expression, Tab};
 use crate::web::{self, layout, page, require_signed_in};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use beam_odata::{Aggregate, EdmType, Property};
 use maud::html;
@@ -97,6 +97,7 @@ pub async fn pivot(
     Path(name): Path<String>,
     Query(query): Query<PivotQuery>,
     Query(pairs): Query<Vec<(String, String)>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
     let signed = match require_signed_in(&state, &headers) {
@@ -394,6 +395,7 @@ pub async fn pivot(
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::Pivot, &carried, table::can_manage(&signed, &entry)))
+        (crate::practice::panel(&state, &signed, &uri, &[&set.name]))
         (crate::fresh::line(&state, &set.name))
         (crate::model::card(&state, &set.name))
         (crate::learn::spot("pivot", "choose what to add up, a column for rows and one across, then Show."))

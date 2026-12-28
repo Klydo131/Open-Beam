@@ -24,6 +24,7 @@ mod people;
 mod pgsql;
 mod pivot;
 mod postgres;
+mod practice;
 mod present;
 mod review;
 mod spc;

@@ -428,3 +428,9 @@ td.decision .who { white-space: nowrap; }
   table.items td.decision::before { display: block; max-width: none; }
 }
 form.panel input + fieldset { margin-top: 1.1rem; }
+/* The practice question stays with the work it is about. */
+.practice { border-left: 4px solid var(--accent); scroll-margin-top: 1rem; }
+.practice h2 { max-width: 44rem; margin: 0.2rem 0 0.6rem; }
+.practice > .hint { margin: 0; }
+.practice > ol { margin: 0.4rem 0; padding-left: 1.3rem; }
+.practice input[name=answer] { max-width: 20rem; margin-bottom: 0.7rem; }

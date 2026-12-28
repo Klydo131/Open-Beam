@@ -15,7 +15,7 @@ use crate::web::{check_csrf, layout, message_page, notice, page, redirect, requi
 use axum::extract::{Form, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use beam_accounts::{Account, AccountError};
+use beam_accounts::{Account, AccountError, Upload};
 use beam_engine::Format;
 use maud::html;
 use serde::Deserialize;
@@ -498,6 +498,37 @@ pub fn store_draft(
     }
 }
 
+/// Adds a file the server made itself as `owner`'s dataset, with no review.
+pub fn add_ready(state: &AppState, owner: i64, name: &str, csv: &[u8]) -> Result<Upload, &'static str> {
+    let failed = "Could not add that data. Please try again.";
+    let id = store_draft(
+        state,
+        owner,
+        name,
+        Kind::Csv,
+        csv,
+        Some("Made-up numbers, for practice."),
+    )?;
+    let draft = state.accounts.draft(id).ok().flatten().ok_or(failed)?;
+    let saved = unused_name(state, name).and_then(|name| {
+        let as_is = beam_engine::Cleaning::default();
+        state
+            .engine
+            .add_upload_cleaned(&name, &draft.file, Format::Csv, as_is)
+            .ok()?;
+        let saved = state.accounts.save_draft(id, &name, beam_accounts::Cleaning::default());
+        if saved.is_err() {
+            let _ = state.engine.remove(&name);
+        }
+        saved.ok()
+    });
+    state.forget_preview(&draft.file);
+    saved.ok_or_else(|| {
+        crate::review::remove_draft(&state.engine, &state.accounts, &draft);
+        failed
+    })
+}
+
 /// A dataset name nobody is using, from what was typed: sales, sales_2, …
 pub fn unused_name(state: &AppState, wanted: &str) -> Option<String> {
     let base = base_name(wanted);
@@ -760,18 +791,25 @@ pub async fn delete(
     if form.confirm != "yes" {
         return redirect(&format!("/datasets/{name}/share?error=confirm"));
     }
-    if state.engine.remove(&upload.name).is_err() || state.accounts.delete_upload(upload.id).is_err() {
+    if remove_dataset(&state, &upload).is_err() {
         return message_page(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Something went wrong",
             "The dataset could not be deleted.",
         );
     }
-    remove_file(&state, &upload.file);
-    if let Some((file, _)) = &upload.previous {
-        remove_file(&state, file);
-    }
     redirect("/?ok=deleted")
+}
+
+/// Deletes a dataset, what was written about it, and its files.
+pub fn remove_dataset(state: &AppState, upload: &Upload) -> Result<(), ()> {
+    state.engine.remove(&upload.name).map_err(|_| ())?;
+    state.accounts.delete_upload(upload.id).map_err(|_| ())?;
+    remove_file(state, &upload.file);
+    if let Some((file, _)) = &upload.previous {
+        remove_file(state, file);
+    }
+    Ok(())
 }
 
 /// Deletes a file from the upload directory that nothing uses any more.

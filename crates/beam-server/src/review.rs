@@ -422,7 +422,7 @@ pub async fn discard(
     redirect("/?ok=discarded")
 }
 
-fn remove_draft(engine: &Engine, accounts: &Store, draft: &Draft) {
+pub(crate) fn remove_draft(engine: &Engine, accounts: &Store, draft: &Draft) {
     if let Some(dir) = engine.upload_dir() {
         if let Err(e) = std::fs::remove_file(dir.join(&draft.file)) {
             eprintln!("could not remove {}: {e}", draft.file);

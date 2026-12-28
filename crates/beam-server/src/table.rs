@@ -10,7 +10,7 @@ use crate::catalog::{self, Entry};
 use crate::feed;
 use crate::web::{self, layout, message_page, page, require_signed_in};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use beam_accounts::{Mode, Role};
 use beam_odata::{EdmType, EntitySet, Property};
@@ -467,6 +467,7 @@ pub async fn dataset(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
     Query(pairs): Query<Vec<(String, String)>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
     let signed = match require_signed_in(&state, &headers) {
@@ -590,6 +591,7 @@ pub async fn dataset(
             }
         }
         (dataset_tabs(set, Tab::Table, &carried, can_manage(&signed, &entry)))
+        (crate::practice::panel(&state, &signed, &uri, &[&set.name]))
         (crate::fresh::line(&state, &set.name))
         (web::notice(&told))
         (crate::views::links(set, &saved, &here))

@@ -6191,6 +6191,209 @@ async fn profile_totals_keep_every_digit() {
     assert!(!about.contains("9,007,199,254,740,992"));
 }
 
+fn practice_of(site: &Site, who: &str) -> Option<beam_accounts::Practice> {
+    site.state.accounts.practice(account_id(site, who)).unwrap()
+}
+
+/// Presses a button of the practice question from the page at `back`.
+async fn practise(site: &Site, cookie: &str, csrf: &str, act: &str, answer: &str, back: &str) -> Reply {
+    let step = practice_of(site, "bob").map_or(0, |p| p.step).to_string();
+    let fields = [("act", act), ("answer", answer), ("back", back), ("step", &step)];
+    submit(site, cookie, csrf, "/learn/practice", &fields).await
+}
+
+#[tokio::test]
+async fn a_practice_job_is_done_on_the_real_pages_which_agree_with_its_answers() {
+    let site = site(false, 1000);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    assert!(get(&site, "/learn", Some(&bob))
+        .await
+        .body
+        .contains("href=\"/learn/practice\">Start"));
+    assert_eq!(
+        practise(&site, &bob, &csrf, "start", "", "").await.location(),
+        "/learn/practice"
+    );
+    let answers = crate::practice::tests::answers(&practice_of(&site, "bob").unwrap());
+    let read = |uri: String| {
+        let (site, bob) = (&site, &bob);
+        async move { get(site, &uri, Some(bob)).await.body }
+    };
+    let invoice = "/datasets/practice_invoice";
+
+    // 1. The filter the steps describe gives the answer.
+    let intro = read("/learn/practice".into()).await;
+    let city = intro
+        .split("went to ")
+        .nth(1)
+        .unwrap()
+        .split('?')
+        .next()
+        .unwrap()
+        .to_string();
+    let filtered = read(format!("{invoice}?column=city&op=eq&value={city}")).await;
+    assert!(
+        filtered.contains(&format!(" of {}</span>", answers[0])),
+        "{}",
+        answers[0]
+    );
+    assert!(filtered.contains("question 1 of 4") && filtered.contains("Select Apply."));
+    let right = practise(&site, &bob, &csrf, "answer", &answers[0], invoice).await;
+    assert_eq!(right.location(), "/learn/practice?ok=right");
+    let next = read(right.location().to_string()).await;
+    assert!(next.contains("Right. ") && next.contains("question 2 of 4"));
+
+    // 2 and 4. The chart's own figures, largest first.
+    let top = |page: &str| {
+        let rows = page
+            .split_once("Values in the chart")
+            .unwrap()
+            .1
+            .split_once("<tbody>")
+            .unwrap()
+            .1;
+        let rows = rows.split("<tr><td>").skip(1).map(|row| {
+            let (name, rest) = row.split_once("</td><td class=\"num\">").unwrap();
+            let value: f64 = rest.split('<').next().unwrap().replace(',', "").parse().unwrap();
+            (name.to_string(), value)
+        });
+        rows.max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0
+    };
+    let chart = read(format!("{invoice}/chart?agg=sum&measure=billed&group=carrier")).await;
+    assert_eq!(top(&chart), answers[1]);
+    practise(&site, &bob, &csrf, "answer", &answers[1].to_lowercase(), invoice).await;
+
+    // 3. The check's own count.
+    let check = read("/check?first=practice_agreed&second=practice_invoice&first_item=shipment&second_item=shipment&first_amount=agreed&second_amount=billed".into()).await;
+    assert!(check.contains(&format!("<strong>{}</strong><span>different</span>", answers[2])));
+    assert!(check.contains("question 3 of 4"));
+    practise(&site, &bob, &csrf, "answer", &answers[2], "/check").await;
+
+    let (carrier, value) = (&answers[1], answers[1].replace(' ', "+"));
+    let chart = read(format!(
+        "{invoice}/chart?agg=sum&measure=billed&group=city&column=carrier&op=eq&value={value}"
+    ))
+    .await;
+    assert!(chart.contains(carrier.as_str()) && chart.contains("no steps this time"));
+    assert_eq!(top(&chart), answers[3]);
+    practise(&site, &bob, &csrf, "answer", &answers[3], invoice).await;
+    let end = read("/learn/practice".into()).await;
+    assert!(end.contains("That was the whole job"));
+    assert!(!read(invoice.into()).await.contains("Practice job"));
+
+    // Again: other lists under the same names; then no trace.
+    let before = practice_of(&site, "bob").unwrap();
+    practise(&site, &bob, &csrf, "start", "", "").await;
+    let again = practice_of(&site, "bob").unwrap();
+    assert_eq!((again.step, again.invoice.as_str()), (0, "practice_invoice"));
+    assert_ne!(before.seed, again.seed);
+    assert_eq!(site.state.accounts.uploads().unwrap().len(), 2);
+    assert_eq!(practise(&site, &bob, &csrf, "end", "", "").await.location(), "/learn");
+    assert!(practice_of(&site, "bob").is_none() && site.state.accounts.uploads().unwrap().is_empty());
+    assert_eq!(upload_files(&site), 0);
+}
+
+#[tokio::test]
+async fn practice_explains_mistakes_and_gives_help_only_as_far_as_it_is_needed() {
+    let site = site(false, 1000);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    practise(&site, &bob, &csrf, "start", "", "").await;
+    let practice = practice_of(&site, "bob").unwrap();
+    let answers = crate::practice::tests::answers(&practice);
+    let back = "/datasets/practice_invoice?column=city&op=eq&value=x";
+
+    // A known mistake: said why, back where they were, nothing given away.
+    let (wrong, why) = crate::practice::tests::slips(&practice, 0).remove(0);
+    let reply = practise(&site, &bob, &csrf, "answer", &wrong, back).await;
+    assert_eq!(reply.location(), format!("{back}#practice"));
+    let page = get(&site, back, Some(&bob)).await.body;
+    assert!(
+        page.contains(&why.replace('&', "&amp;")) && page.contains("aria-invalid=\"true\""),
+        "{why}"
+    );
+    // Anything else, however odd, is shown back as text.
+    practise(&site, &bob, &csrf, "answer", "<b>7</b>", back).await;
+    let page = get(&site, back, Some(&bob)).await.body;
+    assert!(page.contains("Not &lt;b&gt;7&lt;/b&gt;") && !page.contains("<b>7"));
+
+    // It needed help, so the next one starts with all steps but the last.
+    practise(&site, &bob, &csrf, "answer", &answers[0], back).await;
+    let now = practice_of(&site, "bob").unwrap();
+    assert_eq!((now.step, now.shown, now.helped, now.tried.as_str()), (1, 2, false, ""));
+    // The answer is only given after every step was.
+    practise(&site, &bob, &csrf, "reveal", "", back).await;
+    assert_eq!(practice_of(&site, "bob").unwrap().step, 1);
+    practise(&site, &bob, &csrf, "step", "", back).await;
+    assert_eq!(practice_of(&site, "bob").unwrap().shown, 3);
+    let shown = practise(&site, &bob, &csrf, "reveal", "", back).await;
+    let page = get(&site, shown.location(), Some(&bob)).await.body;
+    assert!(page.contains("The answer: ") && page.contains(&answers[1]));
+
+    // A page left open from an earlier question changes nothing.
+    let old = [("act", "answer"), ("answer", answers[2].as_str()), ("step", "0")];
+    submit(&site, &bob, &csrf, "/learn/practice", &old).await;
+    assert_eq!(practice_of(&site, "bob").unwrap().step, 2);
+
+    // It stays off their other datasets.
+    upload(&site, &bob, &csrf, "mine.csv", b"id,amount\n1,2\n", "mine").await;
+    for other in ["/datasets/mine", "/check?first=mine&second=practice_invoice"] {
+        assert!(
+            !get(&site, other, Some(&bob)).await.body.contains("Practice job"),
+            "{other}"
+        );
+    }
+    submit(&site, &bob, &csrf, "/datasets/mine/delete", &[("confirm", "yes")]).await;
+
+    // Nobody else sees the question or the lists, and it takes the form's token.
+    let ada = sign_in(&site, "ada", ADMIN_PASSWORD).await.0;
+    assert!(!get(&site, "/datasets/practice_invoice", Some(&ada))
+        .await
+        .body
+        .contains("Practice job"));
+    let forged = post(&site, "/learn/practice", Some(&bob), &[("act", "end")]).await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(&site, "/learn/practice", None).await.location(), "/login");
+
+    // A list they put their own data in is theirs to keep.
+    let (at, seen) = propose(
+        &site,
+        &bob,
+        &csrf,
+        "practice_agreed",
+        b"shipment,city,carrier,agreed\nMINE,x,y,1\n",
+    )
+    .await;
+    submit(&site, &bob, &csrf, &at, &[("seen", &seen)]).await;
+    practise(&site, &bob, &csrf, "end", "", "").await;
+    let kept: Vec<String> = site
+        .state
+        .accounts
+        .uploads()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert_eq!(kept, ["practice_agreed"]);
+    assert!(practice_of(&site, "bob").is_none());
+
+    // Deleting a list the usual way ends the practice too.
+    practise(&site, &bob, &csrf, "start", "", "").await;
+    assert_eq!(practice_of(&site, "bob").unwrap().agreed, "practice_agreed_2");
+    submit(
+        &site,
+        &bob,
+        &csrf,
+        "/datasets/practice_invoice/delete",
+        &[("confirm", "yes")],
+    )
+    .await;
+    assert!(practice_of(&site, "bob").is_none());
+    assert!(get(&site, "/learn/practice", Some(&bob))
+        .await
+        .body
+        .contains(">Start</button>"));
+}
+
 #[tokio::test]
 async fn every_lesson_lands_on_its_tip_and_people_see_only_their_lessons() {
     let site = editable_site(&format!("{SALE_AND_ITEM}{OF_ITEM}"));

@@ -229,6 +229,24 @@ pub struct Upload {
     pub previous: Option<(String, String)>,
 }
 
+/// Where someone is in the practice job. Deleting either list ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Practice {
+    /// What the lists were made from.
+    pub seed: i64,
+    /// The names of the two lists.
+    pub agreed: String,
+    pub invoice: String,
+    /// Questions answered.
+    pub step: i64,
+    /// Steps shown for the question now.
+    pub shown: i64,
+    /// Whether the question now needed a second try or another step.
+    pub helped: bool,
+    /// The last wrong answer to it, or empty.
+    pub tried: String,
+}
+
 /// A file someone added but has not yet reviewed and saved. Drafts are not
 /// datasets: nobody else can see them, and nothing can read them but the
 /// review page.
@@ -430,6 +448,16 @@ impl Store {
                  upload_id  INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
                  account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                  PRIMARY KEY (upload_id, account_id)
+             );
+             CREATE TABLE IF NOT EXISTS practice (
+                 account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                 seed       INTEGER NOT NULL,
+                 agreed_id  INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+                 invoice_id INTEGER NOT NULL REFERENCES uploads(id) ON DELETE CASCADE,
+                 step       INTEGER NOT NULL DEFAULT 0,
+                 shown      INTEGER NOT NULL,
+                 helped     INTEGER NOT NULL DEFAULT 0,
+                 tried      TEXT NOT NULL DEFAULT ''
              );
              DELETE FROM sessions WHERE expires_at <= datetime('now');",
         )?;
@@ -1782,6 +1810,58 @@ impl Store {
             })?
             .collect::<Result<_, _>>()?;
         Ok(views)
+    }
+
+    pub fn practice(&self, account: i64) -> Result<Option<Practice>, AccountError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare_cached(
+            "SELECT p.seed, a.name, i.name, p.step, p.shown, p.helped, p.tried FROM practice p
+             JOIN uploads a ON a.id = p.agreed_id JOIN uploads i ON i.id = p.invoice_id
+             WHERE p.account_id = ?1",
+        )?;
+        let practice = statement.query_row([account], |row| {
+            Ok(Practice {
+                seed: row.get(0)?,
+                agreed: row.get(1)?,
+                invoice: row.get(2)?,
+                step: row.get(3)?,
+                shown: row.get(4)?,
+                helped: row.get(5)?,
+                tried: row.get(6)?,
+            })
+        });
+        Ok(practice.optional()?)
+    }
+
+    /// Starts the practice job on two uploads, in place of any before.
+    pub fn start_practice(
+        &self,
+        account: i64,
+        seed: i64,
+        agreed: i64,
+        invoice: i64,
+        shown: i64,
+    ) -> Result<(), AccountError> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO practice (account_id, seed, agreed_id, invoice_id, shown) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![account, seed, agreed, invoice, shown],
+        )?;
+        Ok(())
+    }
+
+    /// Records how far someone is; the lists stay as they are.
+    pub fn keep_practice(&self, account: i64, now: &Practice) -> Result<(), AccountError> {
+        self.conn().execute(
+            "UPDATE practice SET step = ?2, shown = ?3, helped = ?4, tried = ?5 WHERE account_id = ?1",
+            params![account, now.step, now.shown, now.helped, now.tried],
+        )?;
+        Ok(())
+    }
+
+    pub fn end_practice(&self, account: i64) -> Result<(), AccountError> {
+        self.conn()
+            .execute("DELETE FROM practice WHERE account_id = ?1", [account])?;
+        Ok(())
     }
 
     /// Saves a view, replacing the one of the same name if there is one.

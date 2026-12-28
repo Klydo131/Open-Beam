@@ -36,6 +36,14 @@ home folder. Your data never leaves your computer.
    - **Download Excel** or **Download CSV** takes exactly what you see.
    - **Sharing** lets colleagues with an account see it too.
 
+## Practise first, if you like
+
+Open **Learn** and start **Practise on a real job**. You get two made-up lists, a
+carrier's invoice and the prices agreed with the carriers, and four questions to
+answer on the real pages. The first question shows every step. After that you see
+fewer steps when it goes well, and more when it does not. Common mistakes are
+explained. There is no score, and you can delete the lists when you are done.
+
 ## Basic or Advanced
 
 Everything above works in **Basic**, the default. If you want more control,

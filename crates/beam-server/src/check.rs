@@ -18,7 +18,7 @@ use crate::export::{self, About, Kind, EXPORT_LIMIT};
 use crate::feed::{self, QueryFailure};
 use crate::web::{check_csrf, layout, message_page, notice, page, redirect, require_signed_in};
 use axum::extract::{Form, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use beam_accounts::{Account, AccountError, Checked, Decision, SavedView, Standing, Verdict};
 use beam_accounts::{MAX_REASON_CHARS, MAX_VIEW_NAME_CHARS};
@@ -95,7 +95,7 @@ fn chosen<'a>(choices: &'a Choices, key: &str) -> &'a str {
     choices.get(key).map_or("", |v| v.trim())
 }
 
-fn number(text: &str) -> Option<f64> {
+pub(crate) fn number(text: &str) -> Option<f64> {
     let value: f64 = text.trim().replace(',', "").parse().ok()?;
     value.is_finite().then_some(value)
 }
@@ -886,9 +886,9 @@ fn save_or_remove(saved: &[SavedView], here: &str, csrf: &str) -> Markup {
     }
 }
 
-pub async fn show(State(state): App, Query(choices): Query<Choices>, headers: HeaderMap) -> Response {
+pub async fn show(State(state): App, Query(choices): Query<Choices>, uri: Uri, headers: HeaderMap) -> Response {
     match require_signed_in(&state, &headers) {
-        Ok(signed) => render(&state, &signed, &choices, None).await,
+        Ok(signed) => render(&state, &signed, &choices, None, &uri).await,
         Err(response) => response,
     }
 }
@@ -903,7 +903,13 @@ struct View<'a> {
     entered: Option<&'a Entered>,
 }
 
-async fn render(state: &Arc<AppState>, signed: &Signed, choices: &Choices, entered: Option<&Entered>) -> Response {
+async fn render(
+    state: &Arc<AppState>,
+    signed: &Signed,
+    choices: &Choices,
+    entered: Option<&Entered>,
+    uri: &Uri,
+) -> Response {
     let account = &signed.session.account;
     let (step, mut problem) = read(state, account, choices);
     let mut status = if problem.is_some() || entered.is_some() {
@@ -977,6 +983,7 @@ async fn render(state: &Arc<AppState>, signed: &Signed, choices: &Choices, enter
         p.crumbs { a href="/" { "Datasets" } " / Check two lists" }
         h1 { "Check two lists" }
         p.lead { "Find what is missing or different between two lists, such as an invoice and the agreed prices, a delivery and its order, or a stock count and the system." }
+        (crate::practice::panel(state, signed, uri, &[chosen(choices, "first"), chosen(choices, "second")]))
         (notice(choices))
         @if let Some(problem) = &problem { p.notice.error role="alert" { (problem) } }
         (saved_list(&saved, &here))
@@ -1166,7 +1173,7 @@ pub async fn decide(State(state): App, headers: HeaderMap, Form(fields): Form<Ve
         )),
         Err(problem) => {
             entered.problem = problem;
-            render(&state, &signed, &choices, Some(&entered)).await
+            render(&state, &signed, &choices, Some(&entered), &Uri::from_static("/check")).await
         }
     }
 }

@@ -506,6 +506,7 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             h1 { "Learn" }
             p.lede { "Short lessons, one task each. Read the steps, then select Try it: the real page opens and an arrow shows where to start." }
         } }
+        (crate::practice::offer(&state, account.id))
         (section("The basics", Audience::Everyone))
         (section("Understand the model", Audience::Model))
         (section("Look after your data", Audience::Curator))

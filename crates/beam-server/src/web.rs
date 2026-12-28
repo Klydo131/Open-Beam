@@ -581,7 +581,10 @@ pub async fn home(State(state): App, Query(query): Query<HashMap<String, String>
             section.panel.narrow {
                 h2 { "Start with your own data" }
                 p { "Add a CSV, Excel or Parquet file. You can explore it here, chart it, share it with colleagues, and open it in Excel or Power BI." }
-                a.button href="/data/new" { "Add data" }
+                div.actions {
+                    a.button href="/data/new" { "Add data" }
+                    a.button.quiet href="/learn/practice" { "Practise with made-up data" }
+                }
             }
         }
         div class={ "stacks" @if picked.is_some() { " with-inspector" } } {

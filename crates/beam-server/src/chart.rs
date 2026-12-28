@@ -9,7 +9,7 @@ use crate::feed;
 use crate::table::{self, filter_expression, group_digits, Tab};
 use crate::web::{self, layout, page, require_signed_in};
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use beam_odata::{Aggregate, Bucket, EdmType, Property};
 use maud::{html, Markup};
@@ -218,6 +218,7 @@ pub async fn chart(
     Path(name): Path<String>,
     Query(query): Query<ChartQuery>,
     Query(pairs): Query<Vec<(String, String)>>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Response {
     let signed = match require_signed_in(&state, &headers) {
@@ -397,6 +398,7 @@ pub async fn chart(
         p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::Chart, &carried, table::can_manage(&signed, &entry)))
+        (crate::practice::panel(&state, &signed, &uri, &[&set.name]))
         (crate::fresh::line(&state, &set.name))
         (crate::model::card(&state, &set.name))
         (crate::learn::spot("chart", "choose what to show and what to group it by, then Draw."))

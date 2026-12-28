@@ -220,6 +220,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/system", get(system::page_route))
         .route("/model", get(crate::model::page_route))
         .route("/learn", get(crate::learn::page_route))
+        .route("/learn/practice", get(crate::practice::show).post(crate::practice::act))
         .route("/model/edit", get(crate::model_edit::edit_route))
         .route("/model/plan", post(crate::model_edit::plan_route))
         .route("/model/apply", post(crate::model_edit::apply_route))
