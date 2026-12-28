@@ -41,49 +41,119 @@ pub fn redirect(to: &str) -> Response {
     (StatusCode::SEE_OTHER, [(LOCATION, to.to_string())]).into_response()
 }
 
+/// The app's own small line drawings, by name.
+pub fn icon(name: &str) -> Markup {
+    let path = match name {
+        "home" => "M4 11l8-7 8 7M6 9.5V20h12V9.5M10 20v-6h4v6",
+        "check" => "M12 4v16M8 20h8M5 7h14M5 7l-3 7h6zM19 7l-3 7h6z",
+        "add" => "M12 5v14M5 12h14",
+        "watch" => "M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12zM12 9a3 3 0 100 6 3 3 0 000-6",
+        "model" => "M9 4h6v5H9zM3 15h6v5H3zM15 15h6v5h-6zM12 9v3M6 15v-3h12v3",
+        "learn" => "M2 9l10-5 10 5-10 5zM6 11.5V16c3.5 3 8.500 3 12 0v-4.500M22 9v6",
+        "people" => "M9 11a3.500 3.500 0 100-7 3.500 3.500 0 000 7M2.500 20c0-4 2.500-6 6.500-6s6.500 2 6.500 6M16 4.500a3.500 3.500 0 010 6.300M18 14.500c2.300.8 3.500 2.600 3.500 5.500",
+        "accounts" => "M12 3l8 3v5c0 5-3.400 8.500-8 10-4.600-1.500-8-5-8-10V6zM9 12l2.200 2.200L15.500 10",
+        "system" => "M3 12h4l3-7 4 14 3-7h4",
+        "developers" => "M8 7l-5 5 5 5M16 7l5 5-5 5M13.500 5l-3 14",
+        "settings" => "M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4M4 12h16",
+        "done" => "M5 12.500l4.500 4.500L19 7.500",
+        "menu" => "M4 7h16M4 12h16M4 17h16",
+        _ => "",
+    };
+    html! {
+        svg.icon viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" { path d=(path) {} }
+    }
+}
+
+fn head(title: &str) -> Markup {
+    html! {
+        head {
+            meta charset="utf-8";
+            meta name="viewport" content="width=device-width, initial-scale=1";
+            title { (title) " · Open Beam" }
+            link rel="stylesheet" href=(stylesheet_href());
+            link rel="icon" href="/static/logo.svg" type="image/svg+xml";
+        }
+    }
+}
+
+fn brand() -> Markup {
+    html! {
+        a.brand href="/" {
+            img src="/static/logo.svg" alt="" width="32" height="32";
+            span { "Open Beam" }
+        }
+    }
+}
+
+/// The menu: what people do, then what helps them do it, then upkeep.
+fn menu(title: &str, admin: bool) -> Markup {
+    let link = |href: &str, name: &str, label: &str| {
+        html! { a href=(href) aria-current=[(title == label).then_some("page")] { (icon(name)) (label) } }
+    };
+    html! {
+        (link("/", "home", "Home"))
+        (link("/check", "check", "Check two lists"))
+        (link("/data/new", "add", "Add data"))
+        (link("/watches", "watch", "Watches"))
+        hr;
+        (link("/model", "model", "Model"))
+        (link("/people", "people", "People"))
+        (link("/learn", "learn", "Learn"))
+        hr;
+        @if admin {
+            (link("/admin/accounts", "accounts", "Accounts"))
+            (link("/admin/system", "system", "System"))
+        }
+        (link("/account", "settings", "Settings"))
+        (link("/developers", "developers", "Developers"))
+    }
+}
+
 pub fn layout(title: &str, signed: Option<&Signed>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
-            head {
-                meta charset="utf-8";
-                meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " · Open Beam" }
-                link rel="stylesheet" href=(stylesheet_href());
-                link rel="icon" href="/static/logo.svg" type="image/svg+xml";
-            }
-            body {
-                header.topbar {
-                    a.brand href="/" {
-                        img src="/static/logo.svg" alt="" width="28" height="28";
-                        span { "Open Beam" }
-                    }
+            (head(title))
+            body.app[signed.is_some()] {
+                @if signed.is_some() { a.skip href="#main" { "Skip to the content" } }
+                header.side {
+                    (brand())
                     @if let Some(signed) = signed {
-                        nav aria-label="Main" {
-                            a href="/" { "Datasets" }
-                            a href="/data/new" { "Add data" }
-                            a href="/people" { "People" }
-                            a href="/watches" { "Watches" }
-                            a href="/model" { "Model" }
-                            @if signed.session.account.role == Role::Admin {
-                                a href="/admin/accounts" { "Accounts" }
-                                a href="/admin/system" { "System" }
+                        @let me = &signed.session.account;
+                        // A popover on a narrow screen; always open beside
+                        // the page on a wide one.
+                        button.quiet.menu-button type="button" popovertarget="menu" { (icon("menu")) "Menu" }
+                        div.menu #menu popover {
+                            nav aria-label="Main" { (menu(title, me.role == Role::Admin)) }
+                            form.signout method="post" action="/logout" {
+                                input type="hidden" name="csrf" value=(signed.session.csrf);
+                                span.who { strong { (me.name()) } span { (role_label(me.role)) } }
+                                button.quiet type="submit" { "Sign out" }
                             }
-                            a href="/account" { "Settings" }
-                            a href="/learn" { "Learn" }
-                            a href="/developers" { "Developers" }
-                        }
-                        form.signout method="post" action="/logout" {
-                            input type="hidden" name="csrf" value=(signed.session.csrf);
-                            span.who {
-                                (signed.session.account.name())
-                                " " span.badge { (role_label(signed.session.account.role)) }
-                            }
-                            button.quiet type="submit" { "Sign out" }
                         }
                     }
                 }
-                main { (body) }
+                main #main tabindex="-1" { (body) }
+            }
+        }
+    }
+}
+
+/// Signing in and setting up: what the app is for, beside the form.
+fn front(title: &str, form: Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            (head(title))
+            body.front {
+                section.pitch aria-label="About Open Beam" {
+                    (brand())
+                    (crate::today::beam(Some(0.7)))
+                    p.tagline { "See what doesn’t add up." }
+                    p { "Put two lists side by side. Find what is missing, what differs and what it is worth, then decide each one and keep the reason." }
+                    p.quietly { "Your data stays on your own server." }
+                }
+                main #main { (form) }
             }
         }
     }
@@ -347,9 +417,8 @@ pub struct SetupForm {
 fn setup_page(status: StatusCode, username: &str, error: Option<&str>) -> Response {
     page(
         status,
-        layout(
+        front(
             "Set up",
-            None,
             html! {
                 section.panel.narrow {
                     h1 { "Welcome to Open Beam" }
@@ -405,9 +474,8 @@ pub struct LoginForm {
 fn login_page(status: StatusCode, username: &str, error: Option<&str>) -> Response {
     page(
         status,
-        layout(
+        front(
             "Sign in",
-            None,
             html! {
                 section.panel.narrow {
                     h1 { "Sign in" }
@@ -554,37 +622,17 @@ pub async fn home(State(state): App, Query(query): Query<HashMap<String, String>
         .and_then(|name| entries.iter().find(|e| e.set.name.eq_ignore_ascii_case(name)));
 
     let body = html! {
-        div.intro {
-            div {
-                h1 { "Datasets" }
-                p.lede { "Choose a dataset to see its description, verified answers and watches, or open it to filter, chart and download." }
-            }
-            div.actions { a.button href="/data/new" { "Add data" } a.button.quiet href="/check" { "Check two lists" } a.button.quiet href="/watches" { "Watches" } }
-        }
         (notice(&query))
-        @if !entries.is_empty() { (stacks::counters(&entries, &facts)) }
-        @if !drafts.is_empty() {
-            section.panel.attention {
-                h2 { "Waiting for your review" }
-                p.hint { "Only you can see these. Review each one and press Save to turn it into a dataset." }
-                ul.people {
-                    @for draft in &drafts {
-                        li {
-                            span { strong { (draft.original_name) } span.muted { " · added " (draft.created_at.get(..16).unwrap_or("")) " UTC" } }
-                            a.button href={ "/data/drafts/" (draft.id) } { "Review" }
-                        }
-                    }
-                }
-            }
+        (crate::today::desk(&state, &signed, &entries, &drafts).await)
+        div.section-label.datasets-label {
+            h2 { "Datasets" }
+            span.count { (entries.len()) }
         }
-        @if entries.is_empty() && drafts.is_empty() {
-            section.panel.narrow {
-                h2 { "Start with your own data" }
+        @if entries.is_empty() {
+            section.panel.empty-state {
+                h3 { "Start with your own data" }
                 p { "Add a CSV, Excel or Parquet file. You can explore it here, chart it, share it with colleagues, and open it in Excel or Power BI." }
-                div.actions {
-                    a.button href="/data/new" { "Add data" }
-                    a.button.quiet href="/learn/practice" { "Practise with made-up data" }
-                }
+                a.button href="/data/new" { "Add data" }
             }
         }
         div class={ "stacks" @if picked.is_some() { " with-inspector" } } {
@@ -601,7 +649,7 @@ pub async fn home(State(state): App, Query(query): Query<HashMap<String, String>
             p.hint { "You will see the same datasets there as here. To download one view instead, use " strong { "Download Excel" } " on its page." }
         }
     };
-    page(StatusCode::OK, layout("Datasets", Some(&signed), body))
+    page(StatusCode::OK, layout("Home", Some(&signed), body))
 }
 
 // --------------------------------------------------------------- my account

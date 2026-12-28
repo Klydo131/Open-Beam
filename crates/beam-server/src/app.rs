@@ -43,6 +43,11 @@ pub struct AppState {
     /// Dataset profiles, each with the engine generation it was worked out
     /// at, so it is reused until the datasets change. Bounded.
     profiles: std::sync::Mutex<std::collections::HashMap<String, (u64, Profile)>>,
+    /// Where each saved check stands, with the engine generation it was
+    /// worked out at. Bounded.
+    tallies: std::sync::Mutex<std::collections::HashMap<String, (u64, crate::check::Tally)>>,
+    /// The accounts whose checks are being worked out now.
+    counting: Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
     /// The model from the configuration, if one was written. Replaced as a
     /// whole when an administrator applies a change.
     pub model: std::sync::RwLock<Option<Arc<crate::model::Model>>>,
@@ -56,6 +61,15 @@ pub struct AppState {
     /// The model's checks against the data and when they were made. An async
     /// lock, held while they run, so concurrent first views wait for one run.
     pub model_checks: tokio::sync::Mutex<Option<(std::time::Instant, Arc<crate::model::Checks>)>>,
+}
+
+/// Held while an account's checks are worked out.
+pub struct Turn(Arc<std::sync::Mutex<std::collections::HashSet<i64>>>, i64);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
 }
 
 impl AppState {
@@ -78,6 +92,8 @@ impl AppState {
             previews: std::sync::Mutex::default(),
             readings: std::sync::Mutex::default(),
             profiles: std::sync::Mutex::default(),
+            tallies: std::sync::Mutex::default(),
+            counting: Arc::default(),
             model: std::sync::RwLock::new(None),
             model_path: None,
             model_source: std::sync::RwLock::default(),
@@ -128,6 +144,31 @@ impl AppState {
             profiles.clear();
         }
         profiles.insert(dataset.to_string(), (generation, figures));
+    }
+
+    /// A turn at working out `account`'s checks, unless one is under way.
+    pub fn count_for(&self, account: i64) -> Option<Turn> {
+        let free = self.counting.lock().unwrap_or_else(|e| e.into_inner()).insert(account);
+        free.then(|| Turn(self.counting.clone(), account))
+    }
+
+    /// Where a check stands, if worked out since the datasets last changed.
+    pub fn remembered_tally(&self, key: &str) -> Option<crate::check::Tally> {
+        let generation = self.engine.generation();
+        let tallies = self.tallies.lock().unwrap_or_else(|e| e.into_inner());
+        tallies
+            .get(key)
+            .filter(|(at, _)| *at == generation)
+            .map(|(_, tally)| tally.clone())
+    }
+
+    pub fn remember_tally(&self, key: String, generation: u64, tally: crate::check::Tally) {
+        const KEPT: usize = 512;
+        let mut tallies = self.tallies.lock().unwrap_or_else(|e| e.into_inner());
+        if tallies.len() >= KEPT {
+            tallies.clear();
+        }
+        tallies.insert(key, (generation, tally));
     }
 
     pub fn forget_preview(&self, file: &str) {

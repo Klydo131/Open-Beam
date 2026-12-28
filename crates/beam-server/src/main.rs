@@ -33,6 +33,7 @@ mod system;
 mod table;
 #[cfg(test)]
 mod tests;
+mod today;
 mod uploads;
 mod versions;
 mod views;

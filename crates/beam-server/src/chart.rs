@@ -395,7 +395,7 @@ pub async fn chart(
     current.extend(carried.iter().copied());
 
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
+        p.crumbs { a href="/" { "Home" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::Chart, &carried, table::can_manage(&signed, &entry)))
         (crate::practice::panel(&state, &signed, &uri, &[&set.name]))

@@ -1247,12 +1247,125 @@ async fn a_check_shows_only_what_the_person_may_see() {
     assert!(!get(&site, "/check", Some(&bob)).await.body.contains("Weekly"));
 }
 
+#[tokio::test]
+async fn the_home_page_puts_undecided_differences_first_and_levels_when_they_are_decided() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let home = |cookie: String| {
+        let site = &site;
+        async move { get(site, "/", Some(&cookie)).await.body }
+    };
+    let empty = home(bob.0.clone()).await;
+    assert!(empty.contains("See what doesn’t add up") && empty.contains("Practise with made-up data"));
+
+    let save = [("name", "Weekly"), ("settings", CHECK)];
+    submit(&site, &bob.0, &bob.1, "/check/save", &save).await;
+    let page = home(bob.0.clone()).await;
+    // 12 and 12.54 both ways, and 49 only in the second, whichever way they go.
+    for part in [
+        "1 thing needs you",
+        "6 items to look into, billed against agreed",
+        "0 of 6 decided",
+    ] {
+        assert!(page.contains(part), "{part} in {page}");
+    }
+    let worth = |page: &str| {
+        let at = page.split("matter-worth\"><strong>").nth(1).expect("an amount");
+        at.split('<').next().unwrap().parse::<f64>().unwrap()
+    };
+    let rows = check_rows(&site, &bob.0, CHECK).await;
+    let size = |rows: &[Vec<String>]| -> f64 {
+        let difference = |r: &Vec<String>| r[4].parse::<f64>().map_or(0.0, f64::abs);
+        rows.iter().skip(1).map(difference).sum()
+    };
+    assert!(
+        (worth(&page) - size(&rows)).abs() < 0.005,
+        "{} {}",
+        worth(&page),
+        size(&rows)
+    );
+    let before = worth(&page);
+
+    // A decision counts at once, though the figures are remembered.
+    let address = format!("/check?{CHECK}");
+    let check = get(&site, &address, Some(&bob.0)).await.body;
+    decide(&site, &bob, &[&tick_of(&check, "A-4")], "dispute", "Not agreed").await;
+    let page = home(bob.0.clone()).await;
+    assert!(page.contains("1 of 6 decided"));
+    assert!((before - worth(&page) - 12.5).abs() < 0.005);
+
+    let check = get(&site, &address, Some(&bob.0)).await.body;
+    let left = ticks_of(&check);
+    let left: Vec<&str> = left.iter().map(String::as_str).collect();
+    decide(&site, &bob, &left, "accept", "Fine").await;
+    // The row that names no item can only be put right in the list itself.
+    let page = home(bob.0.clone()).await;
+    assert!(page.contains("1 item to look into") && page.contains("5 of 6 decided"));
+    assert!(!page.contains("beam settled"));
+    let whole = std::str::from_utf8(AGREED).unwrap().replace("\n,3", "");
+    upload(&site, &bob.0, &bob.1, "whole.csv", whole.as_bytes(), "whole").await;
+    let settings = CHECK.replace("first=agreed", "first=whole");
+    submit(
+        &site,
+        &bob.0,
+        &bob.1,
+        "/check/save",
+        &[("name", "Whole"), ("settings", &settings)],
+    )
+    .await;
+    let check = get(&site, &format!("/check?{settings}"), Some(&bob.0)).await.body;
+    let mut fields = vec![
+        ("settings", settings.as_str()),
+        ("show", ""),
+        ("verdict", "accept"),
+        ("reason", "Fine"),
+    ];
+    let items = ticks_of(&check);
+    fields.extend(items.iter().map(|item| ("item", item.as_str())));
+    submit(&site, &bob.0, &bob.1, "/check/decide", &fields).await;
+    let first = site.state.accounts.views(account_id(&site, "bob"), "").unwrap();
+    let first = first.iter().find(|v| v.name == "Weekly").unwrap().id;
+    submit(&site, &bob.0, &bob.1, &format!("/check/{first}/remove"), &[]).await;
+    let page = home(bob.0.clone()).await;
+    assert!(page.contains("Everything is level") && page.contains("beam settled"));
+    assert!(page.contains(">Whole</a>") && !page.contains("class=\"matters\""));
+
+    // A newer invoice unsettles it again, without waiting for anyone.
+    let newer = String::from_utf8_lossy(BILLED).replace("A-1,100", "A-1,300");
+    let (at, seen) = propose(&site, &bob.0, &bob.1, "billed", newer.as_bytes()).await;
+    submit(&site, &bob.0, &bob.1, &at, &[("seen", &seen)]).await;
+    let page = home(bob.0.clone()).await;
+    assert!(page.contains("1 item to look into") && worth(&page) == 200.0);
+
+    // Someone else sees none of it, and a list that is gone says so.
+    site.state.accounts.create("cat", USER_PASSWORD, Role::User).unwrap();
+    let (cat, _) = sign_in(&site, "cat", USER_PASSWORD).await;
+    assert!(!home(cat).await.contains("Whole"));
+    submit(&site, &bob.0, &bob.1, "/datasets/billed/delete", &[("confirm", "yes")]).await;
+    let page = home(bob.0.clone()).await;
+    assert!(page.contains("This check no longer works.") && !page.contains("beam settled"));
+}
+
 /// The value the page's tick box for `item` sends.
 fn tick_of(page: &str, item: &str) -> String {
     let end = format!(" {item}\"");
     let at = page.find(&end).unwrap_or_else(|| panic!("no tick box for {item}"));
     let start = page[..at].rfind("value=\"").unwrap() + 7;
     page[start..at + end.len() - 1].to_string()
+}
+
+/// The value of every tick box on the page.
+fn ticks_of(page: &str) -> Vec<String> {
+    page.split("name=\"item\" value=\"")
+        .skip(1)
+        .map(|part| {
+            part.split('"')
+                .next()
+                .unwrap()
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+        })
+        .collect()
 }
 
 async fn decide(site: &Site, who: &(String, String), items: &[&str], verdict: &str, reason: &str) -> Reply {
@@ -3022,7 +3135,7 @@ async fn new_files_wait_as_private_drafts_until_saved() {
     assert!(get(&site, "/", Some(&bob))
         .await
         .body
-        .contains("Waiting for your review"));
+        .contains("Added but not saved yet. Only you can see it."));
     let page = get(&site, &review, Some(&bob)).await;
     assert!(
         page.body.contains("<strong>6</strong><span>rows</span>"),
@@ -4599,10 +4712,6 @@ async fn datasets_climb_levels_as_people_describe_watch_and_verify_them() {
     assert_eq!(level(&done), "4");
     // Only the other dataset, `many`, still has a next step.
     assert_eq!(done.matches("Next:").count(), 1, "a trusted dataset has no next step");
-    assert!(
-        done.contains("<dt>Verified</dt><dd>1</dd>"),
-        "the counter bar counts it"
-    );
 }
 
 #[tokio::test]

@@ -580,7 +580,7 @@ pub async fn dataset(
 
     let repeats = crate::model::repeat_notes(&state, &signed.session.account, &set.name).await;
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
+        p.crumbs { a href="/" { "Home" } " / " (set.name) }
         (crate::learn::spot("download", "the Download buttons on the right give you exactly the rows on screen."))
         div.titlebar {
             h1 { (set.name) }

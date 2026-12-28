@@ -15,11 +15,11 @@ you already use, starting with Microsoft Excel and Power BI.
 > are still to come. See the [roadmap](docs/ROADMAP.md).
 
 <p align="center">
-  <img src="docs/images/screens/table.png" alt="A dataset in the Open Beam web interface, filtered to one region and sorted by units." width="100%">
+  <img src="docs/images/screens/datasets.png" alt="The Open Beam home page: a check with undecided differences and a file waiting for review, above the datasets." width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/images/screens/chart.png" alt="A bar chart of units sold by product in the Open Beam web interface." width="100%">
+  <img src="docs/images/screens/check.png" alt="An invoice checked against the agreed rates: what agrees, what differs, and why the totals differ." width="100%">
 </p>
 
 ## What you get
@@ -35,7 +35,8 @@ you already use, starting with Microsoft Excel and Power BI.
 - **Check two lists.** Lay an invoice beside the agreed prices, a delivery
   beside its order, or a stock count beside the system. See what is missing or
   different and why the totals differ. Record what you decided and why, and see
-  it again when the same item comes back next week. See [Check two lists](docs/guides/12-check-two-lists.md).
+  it again when the same item comes back next week. Your home page shows what
+  is still undecided, the most money first. See [Check two lists](docs/guides/12-check-two-lists.md).
 - **Work together.** A People directory with personal contacts, and sharing
   dataset by dataset.
 - **Export anywhere.** Download exactly the view on screen as Excel or CSV

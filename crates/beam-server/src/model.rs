@@ -1194,7 +1194,11 @@ pub async fn page_route(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let body = match state.model() {
         None => html! {
             h1 { "Model" }
-            p.empty { "No model has been written yet. An administrator can describe the business objects the datasets hold, and how they link, in a file named by ontology in beam.toml; see the guide." }
+            section.panel.empty-state {
+                h2 { "No model has been written yet" }
+                p { "A model says what the datasets are about: the customers, orders or shipments in them, how those link, and what each figure means. Everyone then reads the same words the same way." }
+                p.hint { "An administrator writes it in the file that " code { "ontology" } " names in beam.toml." }
+            }
         },
         Some(model) => {
             let checks = checks(&state, &model).await;

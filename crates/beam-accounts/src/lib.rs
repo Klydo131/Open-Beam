@@ -1899,6 +1899,15 @@ impl Store {
         Ok(())
     }
 
+    /// How many decisions were ever made on a check.
+    pub fn decisions_made(&self, check: Checked) -> Result<i64, AccountError> {
+        Ok(self.conn().query_row(
+            "SELECT count(*) FROM decisions WHERE first = ?1 AND second = ?2 AND basis = ?3",
+            params![check.first, check.second, check.basis],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Every decision on a check, the newest first.
     pub fn decisions(&self, check: Checked) -> Result<Vec<Decision>, AccountError> {
         let conn = self.conn();

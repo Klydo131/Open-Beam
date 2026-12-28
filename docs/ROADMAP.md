@@ -33,6 +33,8 @@ Milestones are ordered. Each one should leave the project usable on its own.
       total moves, approve it, go back if it was wrong
 - [x] Check two lists against each other: what is missing or different, and why
       the totals differ; save the check for next time
+- [x] Home shows what needs you: undecided differences, watches and drafts, the
+      most money first
 - [x] Guess first: say what you expect of a check, then compare
 - [x] A practice job on made-up lists: real pages, mistakes explained, help that fades
 - [x] Record what was decided about each difference, by whom and why, and show it

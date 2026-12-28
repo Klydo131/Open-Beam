@@ -56,9 +56,11 @@ is yours: it is not part of the project and Git ignores it.
 
 ## Step 4: Look at your data
 
-The home page lists your datasets. Select **sales**.
+The home page starts with what needs you: differences still to be decided in
+your saved [checks](12-check-two-lists.md), watches that found something, and
+files waiting for your review. Your datasets come below. Select **sales**.
 
-![The Datasets page listing the available datasets](../images/screens/datasets.png)
+![The home page, with what needs you above the datasets](../images/screens/datasets.png)
 
 - Select a column heading to sort by it. Select it again to reverse the order.
 - Use **Show rows where** to filter, for example `region` *equals* `Europe`.

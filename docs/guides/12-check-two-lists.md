@@ -12,7 +12,7 @@ Much careful work comes down to laying one list beside another:
 ## Check them
 
 1. [Add both files](07-add-share-and-export.md#add-a-file) as datasets.
-2. On the **Datasets** page, select **Check two lists** and choose them.
+2. In the menu, select **Check two lists** and choose them.
 3. Under **Match**, choose the column that names the item in each list, such as
    the order number, and the amounts that should be equal. Leave the amounts
    out to check only which items are there.
@@ -22,6 +22,8 @@ Much careful work comes down to laying one list beside another:
 
 ## Read the result
 
+- **The beam** leans towards the list with more undecided differences. It levels
+  as you decide them, and is green when none are left.
 - **Agree, different, only in one list**: how many items of each.
 - **Why the totals differ**: from the first total to the second, one line for
   each reason. The lines always add up.
@@ -30,6 +32,14 @@ Much careful work comes down to laying one list beside another:
   to decide.
 - **Items**: the largest differences first. Select an amount to see the rows
   behind it. **Download Excel** holds every item that does not agree.
+
+## Keep it on your home page
+
+Save a check you will need again. Your home page then shows how many items are
+still to look into and how much they come to, the largest first. The amount adds
+up the size of every undecided difference, whichever way it goes, so an
+overcharge and an undercharge do not cancel out. It follows the lists: update
+one of them, and the home page has the new figures.
 
 ## Guess first
 

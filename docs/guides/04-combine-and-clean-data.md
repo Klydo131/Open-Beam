@@ -68,7 +68,7 @@ GROUP BY region
 """
 ```
 
-Select **sales_by_region** on the Datasets page to see the result.
+Select **sales_by_region** on the home page to see the result.
 
 ## Step 2: Join two files
 

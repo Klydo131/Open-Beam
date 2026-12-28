@@ -221,7 +221,7 @@ pub async fn proposal(
         StatusCode::BAD_REQUEST
     };
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " a href={ "/datasets/" (name) } { (name) } " / Update" }
+        p.crumbs { a href="/" { "Home" } " / " a href={ "/datasets/" (name) } { (name) } " / Update" }
         h1 { "Update " (name) }
         @if query.contains_key("changed") {
             p.notice.error role="alert" { (name) " was updated while you were looking. This is the difference from what is there now." }
@@ -426,7 +426,7 @@ pub async fn versions(
         (&upload.version_at, &at)
     };
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " a href={ "/datasets/" (name) } { (name) } " / Versions" }
+        p.crumbs { a href="/" { "Home" } " / " a href={ "/datasets/" (name) } { (name) } " / Versions" }
         h1 { "What changed in " (name) }
         p.lead { "From the version added " (when(first)) " to the one added " (when(second)) ". The " (if older_first { "newer" } else { "older" }) " one is in use." }
         @match &found {

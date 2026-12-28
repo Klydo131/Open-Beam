@@ -96,7 +96,7 @@ impl Which {
 }
 
 /// Figures [`Check::totals`] returns, in order.
-pub const TOTALS: usize = 17;
+pub const TOTALS: usize = 20;
 /// Values in a row of [`Check::items`]: item, outcome, rows in each list,
 /// amount in each, difference, what to look the rows up by in each, the
 /// key it is matched by, and whether a decision about it stands.
@@ -217,8 +217,9 @@ impl Check {
     /// second and agreeing; then the first total, what is only in the first,
     /// only in the second, the differences, the differences allowed, and the
     /// second total; then items on several rows in each list, and rows
-    /// without an item in each; then items accepted and disputed, and the
-    /// difference the disputed ones make.
+    /// without an item in each; then the differences still open added up,
+    /// their sizes added up, and the sizes of every difference; then items
+    /// accepted and disputed, and the difference the disputed ones make.
     pub fn totals(&self) -> String {
         let count = |o: Outcome| format!("count(*) FILTER (WHERE outcome = '{}')", o.code());
         let sum = |what: &str, o: Outcome| format!("sum({what}) FILTER (WHERE outcome = '{}')", o.code());
@@ -237,6 +238,9 @@ impl Check {
             "count(*) FILTER (WHERE nb > 1 AND k IS NOT NULL)".into(),
             "sum(na) FILTER (WHERE k IS NULL)".into(),
             "sum(nb) FILTER (WHERE k IS NULL)".into(),
+            format!("sum(d) FILTER (WHERE {})", Which::Open.condition()),
+            format!("sum(abs(d)) FILTER (WHERE {})", Which::Open.condition()),
+            format!("sum(abs(d)) FILTER (WHERE {})", Which::Problems.condition()),
             format!("count(*) FILTER (WHERE {})", Which::Accepted.condition()),
             format!("count(*) FILTER (WHERE {})", Which::Disputed.condition()),
             format!("sum(d) FILTER (WHERE {})", Which::Disputed.condition()),

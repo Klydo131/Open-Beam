@@ -301,7 +301,7 @@ async fn show(
         chosen(choices, "how"),
     );
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " a href="/data/new" { "Add data" } " / Combine" }
+        p.crumbs { a href="/" { "Home" } " / " a href="/data/new" { "Add data" } " / Combine" }
         h1 { "Combine two datasets" }
         p.lead { "Make one table from two. Nothing is made until you have seen what would happen." }
         @if let Some(problem) = &problem { p.notice.error role="alert" { (problem) } }

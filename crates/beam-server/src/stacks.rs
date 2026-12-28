@@ -7,8 +7,8 @@
 //! a spine opens the inspector (`/?pick=name`): what the data means, its
 //! verified questions and its watches, with the ways in.
 //!
-//! Everything is drawn on the server, like every other page. The shelves
-//! scroll sideways by themselves, so no script is needed.
+//! Everything is drawn on the server, like every other page. No script
+//! is needed.
 
 use crate::app::AppState;
 use crate::catalog::Entry;
@@ -164,33 +164,6 @@ pub fn lanes(lanes: &[Lane<'_>], facts: &Facts, picked: Option<&str>) -> Markup 
                     }
                 }
             }
-        }
-    }
-}
-
-/// The counter bar along the top of the stacks: totals at a glance.
-pub fn counters(entries: &[Entry], facts: &Facts) -> Markup {
-    let names: Vec<&str> = entries.iter().map(|e| e.set.name.as_str()).collect();
-    let described = names
-        .iter()
-        .filter(|n| facts.described.contains(&n.to_ascii_lowercase()))
-        .count();
-    let watched = names.iter().filter(|n| !facts.watches(n).is_empty()).count();
-    let trusted = names.iter().filter(|n| facts.level(n).0 == 4).count();
-    let verified: usize = names.iter().map(|n| facts.questions(n)).sum();
-    let alerts = names
-        .iter()
-        .flat_map(|n| facts.watches(n))
-        .filter(|w| w.status == Some(WatchStatus::Alert))
-        .count();
-    html! {
-        dl.counters aria-label="Summary" {
-            div { dt { "Datasets" } dd { (names.len()) } }
-            div { dt { "Described" } dd { (described) } }
-            div { dt { "Watched" } dd { (watched) } }
-            div { dt { "Verified" } dd { (trusted) } }
-            div { dt { "Verified questions" } dd { (verified) } }
-            div class={ @if alerts > 0 { "alerting" } } { dt { "Alerts" } dd { (alerts) } }
         }
     }
 }

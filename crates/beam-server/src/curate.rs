@@ -673,7 +673,7 @@ pub async fn about(
     let profile = profile_section(&state, set, &numbers).await;
 
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
+        p.crumbs { a href="/" { "Home" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::About, &[], table::can_manage(&signed, &entry)))
         (crate::fresh::line(&state, &set.name))
@@ -1066,7 +1066,11 @@ pub async fn overview(State(state): App, headers: HeaderMap) -> Response {
         h1 { "Watches" }
         p.hint { "Checks on your datasets that run every hour. Add one from a dataset's About view." }
         @if watches.is_empty() {
-            p.empty { "No watches on datasets you can see." }
+            section.panel.empty-state {
+                h2 { "No watches yet" }
+                p { "A watch looks at a dataset every hour and tells you when something repeats, goes missing or changes too much. What it finds is on your home page." }
+                a.button href="/" { "Choose a dataset" }
+            }
         } @else {
             div.tablewrap tabindex="0" role="region" aria-label="Watches" {
                 table {

@@ -11,7 +11,7 @@ Excel and Power BI can read without installing a driver.
 
 1. Start Open Beam: `cargo run --release -- --config beam.toml`.
 2. Note the feed address it prints, for example `http://127.0.0.1:8787/odata/`.
-   The Datasets page in the browser shows it too.
+   The home page in the browser shows it too.
 3. Have your Open Beam username and password ready.
 4. Keep the Open Beam window open. The feed is available only while it runs.
 

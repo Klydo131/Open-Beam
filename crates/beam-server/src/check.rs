@@ -401,6 +401,124 @@ async fn totals(state: &Arc<AppState>, plan: &Check) -> Result<[f64; TOTALS], Qu
     Ok(totals)
 }
 
+/// Where a check stands, in a few figures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tally {
+    /// Items that do not agree, and those of them not decided yet.
+    pub problems: f64,
+    pub open: f64,
+    /// The sizes of the open differences added up, whichever way they go.
+    pub open_size: f64,
+    /// The same for all of them.
+    all_size: f64,
+    /// Above zero when the second list is the heavier one.
+    side: f64,
+}
+
+impl Tally {
+    fn new(totals: &[f64; TOTALS]) -> Self {
+        let [different, only_first, only_second, .., open_sum, open_size, all_size, accepted, disputed, _] = *totals;
+        let problems = different + only_first + only_second;
+        Self {
+            problems,
+            open: problems - accepted - disputed,
+            open_size,
+            all_size,
+            side: if all_size > 0.0 {
+                open_sum
+            } else {
+                only_second - only_first
+            },
+        }
+    }
+
+    /// From -1 to 1: how much is undecided, towards the heavier list.
+    pub fn lean(&self) -> f64 {
+        if self.open <= 0.0 {
+            return 0.0;
+        }
+        let share = if self.all_size > 0.0 {
+            self.open_size / self.all_size
+        } else {
+            self.open / self.problems
+        };
+        // Never quite level while something is open.
+        share.clamp(0.15, 1.0) * if self.side < 0.0 { -1.0 } else { 1.0 }
+    }
+}
+
+/// A saved check and where it stands: `Ok(None)` when that is not worked
+/// out yet, an error when the check no longer works.
+pub struct Saved {
+    pub view: SavedView,
+    /// `billed against agreed`.
+    pub lists: String,
+    pub tally: Result<Option<Tally>, &'static str>,
+}
+
+/// How long the home page waits for checks to be worked out. They carry on
+/// after that, and are there the next time.
+const HOME_WAITS: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The account's saved checks. Figures are kept until a dataset changes or
+/// another decision is made, and worked out one check at a time.
+pub async fn saved_checks(state: &Arc<AppState>, account: &Account) -> Vec<Saved> {
+    let views = state.accounts.views(account.id, SAVED_UNDER).unwrap_or_default();
+    let mut checks = Vec::new();
+    for view in views {
+        let choices: Choices = form_urlencoded::parse(view.settings.as_bytes()).into_owned().collect();
+        let check = match read(state, account, &choices) {
+            (Step::Ready(check), _) => Some(check),
+            _ => None,
+        };
+        // Decisions are only ever added, or deleted with their dataset, which
+        // changes the engine generation: their number names one state of them.
+        let ready = check.and_then(|check| {
+            let made = state.accounts.decisions_made(check.checked(&check.basis())).ok()?;
+            Some((format!("{made} {}", check.settings()), Arc::new(check)))
+        });
+        checks.push((view, ready));
+    }
+    let missing: Vec<_> = checks
+        .iter()
+        .filter_map(|(_, ready)| ready.clone())
+        .filter(|(key, _)| state.remembered_tally(key).is_none())
+        .collect();
+    if !missing.is_empty() {
+        if let Some(turn) = state.count_for(account.id) {
+            let worker = state.clone();
+            let work = tokio::spawn(async move {
+                for (key, check) in missing {
+                    let generation = worker.engine.generation();
+                    let plan = History::of(&worker, &check).ok().and_then(|h| check.plan(&h));
+                    if let Some(plan) = plan {
+                        if let Ok(totals) = totals(&worker, &plan).await {
+                            worker.remember_tally(key, generation, Tally::new(&totals));
+                        }
+                    }
+                }
+                drop(turn);
+            });
+            let _ = tokio::time::timeout(HOME_WAITS, work).await;
+        }
+    }
+    checks
+        .into_iter()
+        .map(|(view, ready)| match ready {
+            Some((key, check)) => Saved {
+                view,
+                lists: format!("{} against {}", check.second.name, check.first.name),
+                tally: Ok(state.remembered_tally(&key)),
+            },
+            None => Saved {
+                view,
+                lists: String::new(),
+                tally: Err("This check no longer works. A list or a column may be gone."),
+            },
+        })
+        .collect()
+}
+
 async fn answer(state: &Arc<AppState>, plan: &Check, which: Which) -> Result<Found, QueryFailure> {
     let totals = totals(state, plan).await?;
     let alike = if totals[1] > 0.0 && totals[2] > 0.0 {
@@ -445,6 +563,22 @@ fn result(check: &Chosen, found: &Found) -> Markup {
     html! {
         section #result {
             h2.section { "Result" }
+            @let tally = Tally::new(&found.totals);
+            @if problems > 0.0 {
+                div.balance {
+                    (crate::today::beam(Some(tally.lean())))
+                    div {
+                        @if tally.open > 0.0 {
+                            p.big { strong { (format_number(tally.open)) } " to look into" }
+                            @if tally.open_size > 0.0 { p { "Differences of " strong { (format_number(tally.open_size)) } " are still to be decided." } }
+                        } @else {
+                            p.big { "Level: every difference is decided" }
+                        }
+                        (crate::today::progress(&tally))
+                        @if tally.open > 0.0 { p.hint { "The beam levels as you decide what to accept and what to dispute. " a href="#items" { "Start with the largest" } } }
+                    }
+                }
+            }
             div.stats {
                 div.good[agree > 0.0] { strong { (format_number(agree)) } span { "agree" } }
                 @if amounts { div.warn[different > 0.0] { strong { (format_number(different)) } span { "different" } } }
@@ -468,21 +602,44 @@ fn result(check: &Chosen, found: &Found) -> Markup {
             }
         }
         @if amounts && problems > 0.0 {
+            @let steps = [
+                (format!("Only in {first}"), -gone, gone != 0.0),
+                (format!("Only in {second}"), added, added != 0.0),
+                ("Different amounts".into(), moved, different > 0.0),
+                ("Small differences you allow".into(), allowed, format_number(allowed) != "0"),
+            ];
+            @let largest = steps.iter().map(|(_, by, _)| by.abs()).fold(0.0, f64::max);
             section {
                 h2.section { "Why the totals differ" }
                 div.tablewrap tabindex="0" role="region" aria-label="Why the totals differ" {
-                    table {
+                    table.bridge {
                         tbody {
-                            tr { th scope="row" { "Total of " (first) } td.num { (format_number(total_first)) } }
-                            @if gone != 0.0 { tr { th scope="row" { "Only in " (first) } td.num { (signed_number(-gone)) } } }
-                            @if added != 0.0 { tr { th scope="row" { "Only in " (second) } td.num { (signed_number(added)) } } }
-                            @if different > 0.0 { tr { th scope="row" { "Different amounts" } td.num { (signed_number(moved)) } } }
-                            @if format_number(allowed) != "0" { tr { th scope="row" { "Small differences you allow" } td.num { (signed_number(allowed)) } } }
-                            tr { th scope="row" { "Total of " (second) } td.num { strong { (format_number(total_second)) } } }
+                            tr { th scope="row" { "Total of " (first) } td {} td.num { (format_number(total_first)) } }
+                            @for (what, by, shown) in &steps { @if *shown {
+                                tr { th scope="row" { (what) } td { (step_bar(*by, largest)) } td.num { (signed_number(*by)) } }
+                            } }
+                            tr { th scope="row" { "Total of " (second) } td {} td.num { strong { (format_number(total_second)) } } }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+/// One step between the totals, to the left when it lowers the second.
+/// Only the steps share a scale: beside whole totals they would vanish.
+fn step_bar(by: f64, largest: f64) -> Markup {
+    let width = if largest > 0.0 {
+        (by.abs() / largest * 100.0).max(1.0)
+    } else {
+        0.0
+    };
+    let x = if by < 0.0 { 100.0 - width } else { 100.0 };
+    html! {
+        svg.step.down[by < 0.0] viewBox="0 0 200 14" preserveAspectRatio="none" aria-hidden="true" focusable="false" {
+            rect x=(format!("{x:.1}")) y="1" width=(format!("{width:.1}")) height="12" {}
+            path d="M100 0v14" {}
         }
     }
 }
@@ -980,7 +1137,7 @@ async fn render(
         entered,
     };
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / Check two lists" }
+        p.crumbs { a href="/" { "Home" } " / Check two lists" }
         h1 { "Check two lists" }
         p.lead { "Find what is missing or different between two lists, such as an invoice and the agreed prices, a delivery and its order, or a stock count and the system." }
         (crate::practice::panel(state, signed, uri, &[chosen(choices, "first"), chosen(choices, "second")]))

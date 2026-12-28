@@ -168,7 +168,7 @@ pub async fn review(
     let csrf = &signed.session.csrf;
 
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / Review" }
+        p.crumbs { a href="/" { "Home" } " / Review" }
         h1 { "Review before saving" }
         (notice(&query))
         p.lead { "From " strong { (draft.original_name) } ". Only you can see this draft. Nothing is saved as a dataset until you press " strong { "Save" } "." }

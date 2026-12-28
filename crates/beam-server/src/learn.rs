@@ -73,7 +73,7 @@ const LESSONS: &[Lesson] = &[
         id: "datasets",
         title: "Find your data",
         steps: &[
-            "Every card on the Datasets page is one dataset.",
+            "Every card under Datasets on the home page is one dataset.",
             "Choose a card to see what it holds, then open it.",
         ],
         picture: &["sales", "customers", "orders"],
@@ -239,7 +239,7 @@ const LESSONS: &[Lesson] = &[
         id: "check",
         title: "Check one list against another",
         steps: &[
-            "On the Datasets page, choose Check two lists, then the two lists.",
+            "In the menu, choose Check two lists, then the two lists.",
             "Say which column names the item and which amounts should be equal.",
             "Tick what you looked into, choose, and say why. It is remembered.",
         ],

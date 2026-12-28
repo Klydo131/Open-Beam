@@ -33,7 +33,7 @@
 Until you save, the file is a draft that only you can see, not even
 administrators. **Discard draft** deletes it. Drafts you neither save nor
 discard are deleted after 7 days. Files you haven't reviewed yet are listed on
-the Datasets page under **Waiting for your review**.
+your home page until you do.
 
 Tidying never edits your file. It is applied whenever the dataset is read, so
 the original is always there.

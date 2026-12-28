@@ -278,7 +278,7 @@ fn upload_page(signed: &Signed, state: &AppState, update: &str, error: Option<&s
         StatusCode::OK
     };
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } @if !update.is_empty() { " / " a href={ "/datasets/" (update) } { (update) } } " / " (if update.is_empty() { "Add data" } else { "Update" }) }
+        p.crumbs { a href="/" { "Home" } @if !update.is_empty() { " / " a href={ "/datasets/" (update) } { (update) } } " / " (if update.is_empty() { "Add data" } else { "Update" }) }
         h1 { @if update.is_empty() { "Add data" } @else { "Update " (update) } }
         @if let Some(error) = error { p.notice.error role="alert" { (error) } }
         @if update.is_empty() { (crate::learn::spot("add", "choose a CSV, Excel or Parquet file, then check the preview.")) }
@@ -610,7 +610,7 @@ pub async fn sharing(
     let set = &entry.set;
 
     let body = html! {
-        p.crumbs { a href="/" { "Datasets" } " / " (set.name) }
+        p.crumbs { a href="/" { "Home" } " / " (set.name) }
         h1 { (set.name) }
         (table::dataset_tabs(set, Tab::Share, &[], true))
         (notice(&query))
