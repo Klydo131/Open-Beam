@@ -415,3 +415,16 @@ td.decision .who { white-space: nowrap; }
 .decide #reason { width: 100%; box-sizing: border-box; }
 .decide #reason-hint { margin: 0.35rem 0 0.9rem; }
 #items + form { margin: 1.5rem 0; }
+/* On a phone each item is a card, so nothing is off to the side. */
+@media (max-width: 40rem) {
+  .tablewrap:has(> table.items) { background: none; border: 0; overflow: visible; }
+  table.items, table.items tbody, table.items tr, table.items th, table.items td { display: block; }
+  table.items thead, table.items td:empty { display: none; }
+  table.items tr { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); margin-bottom: 0.7rem; overflow: clip; }
+  table.items th { position: static; white-space: normal; overflow-wrap: anywhere; }
+  table.items td { display: flex; justify-content: space-between; gap: 1rem; border: 0; padding: 0.3rem 0.75rem; white-space: normal; }
+  table.items td::before { content: attr(data-label); color: var(--muted); flex: none; max-width: 50%; overflow-wrap: anywhere; }
+  table.items td.decision { display: block; min-width: 0; max-width: none; border-top: 1px solid var(--border); padding: 0.5rem 0.75rem; }
+  table.items td.decision::before { display: block; max-width: none; }
+}
+form.panel input + fieldset { margin-top: 1.1rem; }

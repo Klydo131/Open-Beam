@@ -95,16 +95,18 @@ fn chosen<'a>(choices: &'a Choices, key: &str) -> &'a str {
     choices.get(key).map_or("", |v| v.trim())
 }
 
+fn number(text: &str) -> Option<f64> {
+    let value: f64 = text.trim().replace(',', "").parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
 /// `5` or `2%`; empty is none.
 fn allowance(text: &str) -> Option<Allowance> {
-    let number = |text: &str| {
-        let value: f64 = text.trim().replace(',', "").parse().ok()?;
-        (value.is_finite() && value >= 0.0).then_some(value)
-    };
+    let size = |text: &str| number(text).filter(|value| *value >= 0.0);
     match text.strip_suffix('%') {
         _ if text.is_empty() => Some(Allowance::Amount(0.0)),
-        Some(share) => Some(Allowance::Share(number(share)? / 100.0)),
-        None => Some(Allowance::Amount(number(text)?)),
+        Some(share) => Some(Allowance::Share(size(share)? / 100.0)),
+        None => Some(Allowance::Amount(size(text)?)),
     }
 }
 
@@ -351,12 +353,56 @@ async fn items(state: &Arc<AppState>, plan: &Check, which: Which, limit: u64) ->
     Ok(rows.into_iter().filter_map(item).collect())
 }
 
-async fn answer(state: &Arc<AppState>, plan: &Check, which: Which) -> Result<Found, QueryFailure> {
+/// What someone expects of a check before seeing its result. It is only in
+/// the address, and never kept.
+struct Guess {
+    /// Items that will not agree.
+    problems: f64,
+    second_total: Option<f64>,
+    /// What most of those items will be.
+    most: Outcome,
+}
+
+/// `None` when the person did not ask to guess first; an error, empty before
+/// the first try, when there is no full guess yet.
+fn guess(check: &Chosen, choices: &Choices) -> Option<Result<Guess, &'static str>> {
+    if chosen(choices, "practice").is_empty() {
+        return None;
+    }
+    let [problems, total, most] = ["expect_items", "expect_total", "expect_most"].map(|key| chosen(choices, key));
+    if [problems, total, most].iter().all(|text| text.is_empty()) {
+        return Some(Err(""));
+    }
+    let amounts = check.amounts.is_some();
+    let Some(problems) = number(problems).filter(|n| *n >= 0.0 && n.fract() == 0.0) else {
+        return Some(Err("Say how many items will not agree, as a whole number."));
+    };
+    let second_total = number(total);
+    if amounts && second_total.is_none() {
+        return Some(Err("Say what the second total will be, as a number."));
+    }
+    let possible = |o: &Outcome| *o != Outcome::Agree && (amounts || *o != Outcome::Different);
+    let Some(most) = Outcome::parse(most).filter(possible) else {
+        return Some(Err("Choose what most of them will be."));
+    };
+    Some(Ok(Guess {
+        problems,
+        second_total: second_total.filter(|_| amounts),
+        most,
+    }))
+}
+
+async fn totals(state: &Arc<AppState>, plan: &Check) -> Result<[f64; TOTALS], QueryFailure> {
     let rows = feed::run(state, plan.totals(), &plan.params, TOTALS).await?;
     let mut totals = [0.0; TOTALS];
     for (slot, value) in totals.iter_mut().zip(rows.first().ok_or(QueryFailure::Internal)?) {
         *slot = value.as_f64().ok_or(QueryFailure::Rejected)?;
     }
+    Ok(totals)
+}
+
+async fn answer(state: &Arc<AppState>, plan: &Check, which: Which) -> Result<Found, QueryFailure> {
+    let totals = totals(state, plan).await?;
     let alike = if totals[1] > 0.0 && totals[2] > 0.0 {
         feed::run(state, plan.alike(PAIRS), &plan.params, ALIKE_WIDTH)
             .await?
@@ -441,6 +487,88 @@ fn result(check: &Chosen, found: &Found) -> Markup {
     }
 }
 
+/// What an item that does not agree is, where nothing around it says so.
+fn kind(check: &Chosen, outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Different => "Different amounts".into(),
+        other => check.words(other),
+    }
+}
+
+/// Asks what the person expects, showing only the first list.
+fn guess_form(check: &Chosen, totals: &[f64; TOTALS], choices: &Choices) -> Markup {
+    let [different, only_first, _, agree, total_first, ..] = *totals;
+    let (first, second) = (&check.first.name, &check.second.name);
+    let settings = check.settings();
+    let amounts = check.amounts.is_some();
+    let most = chosen(choices, "expect_most");
+    html! {
+        form.panel.narrow method="get" action="/check#expected" {
+            h2 { "What do you expect?" }
+            p { strong { (first) } " has " (format_number(different + only_first + agree)) " items" @if amounts { ", " (format_number(total_first)) " in total" } ". Before you see how " strong { (second) } " compares, say what you think." }
+            @for (key, value) in form_urlencoded::parse(settings.as_bytes()) { input type="hidden" name=(key) value=(value); }
+            input type="hidden" name="practice" value="guess";
+            label for="expect_items" { "How many items will not agree?" }
+            input #expect_items name="expect_items" value=(chosen(choices, "expect_items")) required inputmode="numeric" maxlength="20" autocomplete="off";
+            @if amounts {
+                label for="expect_total" { "What will the total of " (second) " be?" }
+                input #expect_total name="expect_total" value=(chosen(choices, "expect_total")) required inputmode="text" maxlength="30" autocomplete="off";
+            }
+            fieldset {
+                legend { "What will most of them be?" }
+                @for outcome in [Outcome::Different, Outcome::OnlyFirst, Outcome::OnlySecond] {
+                    @if amounts || outcome != Outcome::Different {
+                        label.choice { input type="radio" name="expect_most" value=(outcome.code()) required checked[most == outcome.code()]; span { (kind(check, outcome)) } }
+                    }
+                }
+            }
+            div.actions {
+                button type="submit" { "Show the result" }
+                a.button.quiet href={ "/check?" (settings) "#result" } { "Skip" }
+            }
+            p.hint { "A rough guess is enough. Only you see it, and it is not kept." }
+        }
+    }
+}
+
+/// The guess beside what the lists say.
+fn compared(check: &Chosen, totals: &[f64; TOTALS], guess: &Guess) -> Markup {
+    let [different, only_first, only_second, ..] = *totals;
+    let total_second = totals[9];
+    let kinds = [
+        (Outcome::Different, different),
+        (Outcome::OnlyFirst, only_first),
+        (Outcome::OnlySecond, only_second),
+    ];
+    let largest = different.max(only_first).max(only_second);
+    let most: Vec<String> = kinds
+        .into_iter()
+        .filter(|(_, n)| largest > 0.0 && *n == largest)
+        .map(|(outcome, _)| kind(check, outcome))
+        .collect();
+    let most = if most.is_empty() {
+        "None: all agree".into()
+    } else {
+        most.join(", ")
+    };
+    html! {
+        section #expected {
+            h2.section { "What you expected" }
+            div.tablewrap tabindex="0" role="region" aria-label="What you expected" {
+                table {
+                    thead { tr { td {} th.num scope="col" { "You expected" } th.num scope="col" { "The lists say" } } }
+                    tbody {
+                        tr { th scope="row" { "Items that do not agree" } td.num { (format_number(guess.problems)) } td.num { strong { (format_number(different + only_first + only_second)) } } }
+                        @if let Some(total) = guess.second_total { tr { th scope="row" { "Total of " (check.second.name) } td.num { (format_number(total)) } td.num { strong { (format_number(total_second)) } } } }
+                        tr { th scope="row" { "Most of them" } td.num { (kind(check, guess.most)) } td.num { strong { (most) } } }
+                    }
+                }
+            }
+            p.hint { "Where the two are furthest apart, there is something to learn: about these lists, or about what you took for granted." }
+        }
+    }
+}
+
 /// What the person sent with a decision that could not be recorded, to be
 /// put right without typing it again.
 struct Entered {
@@ -482,7 +610,7 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
     let can_decide = shown != Which::With(Outcome::Agree) && found.items.iter().any(|i| i.token().is_some());
     let table = html! {
         div.tablewrap.rows tabindex="0" role="region" aria-label="Items" {
-            table {
+            table.items {
                 thead { tr {
                     th scope="col" { "Item" } th scope="col" { "Result" }
                     @if amounts {
@@ -503,12 +631,12 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                             None => (name),
                         }
                     }
-                    td { (check.words(item.outcome)) }
+                    td data-label="Result" { (check.words(item.outcome)) }
                     @for (i, (set, column)) in [(&check.first, &check.items.0), (&check.second, &check.items.1)].into_iter().enumerate() {
-                        td.num { (cell(item, i, amounts, set, column)) }
+                        td.num data-label=(if amounts { set.name.clone() } else { format!("Rows in {}", set.name) }) { (cell(item, i, amounts, set, column)) }
                     }
-                    @if amounts { td.num { strong { (signed_number(item.difference)) } } }
-                    td.decision { @if let Some(all) = item.key.as_deref().and_then(|key| earlier.get(key)) { (decided(check, item, all)) } }
+                    @if amounts { td.num data-label="Difference" { strong { (signed_number(item.difference)) } } }
+                    @if let Some(all) = item.key.as_deref().and_then(|key| earlier.get(key)) { td.decision data-label="Decision" { (decided(check, item, all)) } } @else { td.decision {} }
                 } } }
             }
         }
@@ -715,7 +843,11 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
             label for="allow" { "Difference to allow (optional)" }
             input #allow name="allow" value=(picked("allow", "")) inputmode="text" maxlength="20" autocomplete="off" aria-describedby="allow-hint";
             p.hint #allow-hint { "An amount such as 5, or a share such as 2%." }
-            div.actions { button.quiet[again] type="submit" { "Check" } }
+            div.actions {
+                button.quiet[again] type="submit" { "Check" }
+                button.quiet type="submit" name="practice" value="ask" { "Guess first" }
+            }
+            p.hint { "Guess first asks what you expect before showing the result. Good practice when you are learning, or when you know these lists well." }
         }
     }
 }
@@ -781,21 +913,38 @@ async fn render(state: &Arc<AppState>, signed: &Signed, choices: &Choices, enter
     };
     let shown = which(chosen(choices, "show")).unwrap_or(Which::Open);
     let mut found = None;
+    let mut asking = None;
+    let mut guessed = None;
     if let Step::Ready(check) = &step {
-        let answered = match History::of(state, check) {
-            Ok(history) => match check.plan(&history) {
-                Some(plan) => answer(state, &plan, shown).await.map(|found| (found, history)),
-                None => Err(QueryFailure::Rejected),
-            },
-            // Never a list that looks undecided because it could not look.
-            Err(_) => Err(QueryFailure::Internal),
-        };
-        match answered {
-            Ok(answered) => found = Some(answered),
-            Err(failure) => {
-                problem = Some(failed(failure));
-                status = StatusCode::SERVICE_UNAVAILABLE;
+        let failure = match guess(check, choices) {
+            // Only the figures the question needs, until the guess is made.
+            Some(Err(why)) => {
+                if !why.is_empty() {
+                    problem = Some(why);
+                    status = StatusCode::BAD_REQUEST;
+                }
+                let read = match check.plan(&History(Vec::new())) {
+                    Some(plan) => totals(state, &plan).await,
+                    None => Err(QueryFailure::Rejected),
+                };
+                read.map(|totals| asking = Some(totals)).err()
             }
+            made => {
+                guessed = made.and_then(Result::ok);
+                let answered = match History::of(state, check) {
+                    Ok(history) => match check.plan(&history) {
+                        Some(plan) => answer(state, &plan, shown).await.map(|found| (found, history)),
+                        None => Err(QueryFailure::Rejected),
+                    },
+                    // Never a list that looks undecided because it could not look.
+                    Err(_) => Err(QueryFailure::Internal),
+                };
+                answered.map(|answered| found = Some(answered)).err()
+            }
+        };
+        if let Some(failure) = failure {
+            problem = Some(failed(failure));
+            status = StatusCode::SERVICE_UNAVAILABLE;
         }
     }
     let saved = state.accounts.views(account.id, SAVED_UNDER).unwrap_or_default();
@@ -831,15 +980,25 @@ async fn render(state: &Arc<AppState>, signed: &Signed, choices: &Choices, enter
         (notice(choices))
         @if let Some(problem) = &problem { p.notice.error role="alert" { (problem) } }
         (saved_list(&saved, &here))
+        @if matches!(step, Step::Start) && !saved.is_empty() {
+            nav.saved-views aria-label="Guess before you see the result" {
+                span { "Guess first" }
+                @for view in &saved { a.quiet href={ "/check?" (view.settings) "&practice=ask" } { (view.name) } }
+            }
+        }
         (crate::learn::spot("check", "choose the two lists, then Continue."))
         @if names.len() < 2 {
             section.panel.narrow {
                 p { "You need two datasets to check, one for each list." }
                 a.button href="/data/new" { "Add data" }
             }
+        } @else if let (Step::Ready(check), Some(totals)) = (&step, &asking) {
+            (guess_form(check, totals, choices))
+            details.panel { summary { "Change this check" } (steps) }
         } @else if let (Step::Ready(check), Some((found, history))) = (&step, &found) {
             p { strong { (check.first.name) } " against " strong { (check.second.name) } ", matching " (check.items.0) " with " (check.items.1)
                 @if let Some((a, b)) = &check.amounts { ", comparing " (a) " with " (b) @if !check.allow.is_empty() { ", allowing " (check.allow) } } "." }
+            @if let Some(guess) = &guessed { (compared(check, &found.totals, guess)) }
             (result(check, found))
             (list(check, found, history, &view, &signed.session.csrf))
             (save_or_remove(&saved, &here, &signed.session.csrf))

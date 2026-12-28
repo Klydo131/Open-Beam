@@ -31,6 +31,17 @@ Much careful work comes down to laying one list beside another:
 - **Items**: the largest differences first. Select an amount to see the rows
   behind it. **Download Excel** holds every item that does not agree.
 
+## Guess first
+
+Select **Guess first** instead of **Check** to say what you expect before you see
+the result: how many items will not agree, what the second total will be, and
+what most of the differences will be. Your guess is then shown beside what the
+lists say. Your saved checks can be opened the same way from **Check two lists**.
+
+For someone new, it builds a feel for what is normal. For someone who knows the
+lists well, a surprise is a sign that something changed. There is no score, only
+you see the guess, and it is not kept. **Skip** goes straight to the result.
+
 ## Decide, and say why
 
 Under **Items**, tick the ones you looked into. One decision can cover many, for

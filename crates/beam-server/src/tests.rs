@@ -1322,6 +1322,93 @@ async fn a_decision_is_kept_with_its_reason_until_the_figures_change() {
 }
 
 #[tokio::test]
+async fn a_person_can_say_what_they_expect_before_seeing_the_result() {
+    let site = site(false, 100);
+    let (bob, csrf) = two_lists(&site).await;
+    let ask = format!("/check?{CHECK}&practice=ask");
+    let page = get(&site, &ask, Some(&bob)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("What do you expect?") && page.body.contains("265.1 in total"));
+    // Nothing of the result is given away.
+    for secret in [
+        "314.64",
+        "82.5",
+        "A-4",
+        "To look into",
+        "agree</span>",
+        "Why the totals differ",
+    ] {
+        assert!(!page.body.contains(secret), "{secret}");
+    }
+    let try_it = |rest: &str| format!("/check?{CHECK}&practice=guess&{rest}");
+    let full = "expect_items=1%2C000&expect_total=-300.5&expect_most=first";
+    let page = get(&site, &try_it(full), Some(&bob)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let table = page
+        .body
+        .split_once("What you expected")
+        .unwrap()
+        .1
+        .split_once("</table>")
+        .unwrap()
+        .0
+        .to_string();
+    for (expected, real) in [
+        ("1,000", "6"),
+        ("-300.5", "314.64"),
+        ("Only in agreed", "Different amounts, Only in agreed, Only in billed"),
+    ] {
+        let row = format!(">{expected}</td><td class=\"num\"><strong>{real}</strong>");
+        assert!(table.contains(&row), "{row} in {table}");
+    }
+    assert!(page.body.contains("To look into (6)"), "the result follows");
+    for (rest, why) in [
+        ("expect_items=2.5&expect_total=1&expect_most=first", "whole number"),
+        ("expect_items=-1&expect_total=1&expect_most=first", "whole number"),
+        ("expect_items=3&expect_total=lots&expect_most=first", "second total"),
+        ("expect_items=3&expect_total=1&expect_most=agree", "most of them"),
+        ("expect_items=3&expect_total=1", "most of them"),
+    ] {
+        let again = get(&site, &try_it(rest), Some(&bob)).await;
+        assert_eq!(again.status, StatusCode::BAD_REQUEST, "{rest}");
+        assert!(again.body.contains(why) && !again.body.contains("314.64"), "{rest}");
+    }
+    let kept = get(&site, &try_it("expect_items=3&expect_total=lots"), Some(&bob))
+        .await
+        .body;
+    assert!(kept.contains("value=\"3\"") && kept.contains("value=\"lots\""));
+
+    // Without amounts there is no total to guess, and nothing can be "different".
+    let presence = "/check?first=agreed&second=billed&first_item=order&second_item=order";
+    let page = get(&site, &format!("{presence}&practice=ask"), Some(&bob)).await.body;
+    assert!(!page.contains("expect_total") && !page.contains("value=\"different\""));
+    let page = get(
+        &site,
+        &format!("{presence}&practice=guess&expect_items=4&expect_most=second"),
+        Some(&bob),
+    )
+    .await;
+    assert!(page.body.contains("What you expected") && !page.body.contains("Total of"));
+
+    // A saved check can be guessed at too, and the guess is never saved with it.
+    let with_guess = format!("{CHECK}&practice=guess&{full}");
+    submit(
+        &site,
+        &bob,
+        &csrf,
+        "/check/save",
+        &[("name", "Weekly"), ("settings", &with_guess)],
+    )
+    .await;
+    assert_eq!(
+        site.state.accounts.views(account_id(&site, "bob"), "").unwrap()[0].settings,
+        CHECK
+    );
+    let start = get(&site, "/check", Some(&bob)).await.body;
+    assert!(start.contains(&format!("{}&amp;practice=ask", CHECK.replace('&', "&amp;"))));
+}
+
+#[tokio::test]
 async fn asking_is_not_deciding() {
     let site = site(false, 100);
     let bob = two_lists(&site).await;
