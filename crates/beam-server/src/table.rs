@@ -36,6 +36,14 @@ const OPERATORS: &[(&str, &str, bool)] = &[
     ("notempty", "is not empty", false),
 ];
 
+/// A comparison as a person reads it.
+pub fn comparison_words(op: &str) -> &str {
+    match op {
+        "same" => "equals",
+        _ => OPERATORS.iter().find(|(code, _, _)| *code == op).map_or(op, |o| o.1),
+    }
+}
+
 /// Comparisons that need no value.
 pub fn needs_value(op: &str) -> bool {
     !matches!(op, "empty" | "notempty")
@@ -514,6 +522,12 @@ pub fn dataset_tabs(set: &EntitySet, current: Tab, filter: &[(&str, &str)], mana
     }
 }
 
+fn pairs_query(pairs: &[(&str, &str)]) -> String {
+    form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
+}
+
 /// The formula that loads a feed address in Power Query (Excel and Power BI).
 pub fn power_query(url: &str) -> String {
     format!(
@@ -733,6 +747,12 @@ pub async fn dataset(
         }
         (calculated_columns(set, &query, &view, calc_problem.as_deref()))
         (crate::views::save_or_remove(set, &saved, &here, works, &signed.session.csrf))
+        // A watch reads the dataset's own columns, so not calculated ones.
+        @if works && query.calc.is_empty() && crate::curate::can_curate(&signed.session.account, &entry) {
+            @if filtered || query.and.is_some() {
+                p.hint { a href={ (with_query(&format!("/datasets/{}/about", set.name), &pairs_query(&carried))) "#watch" } { "Watch only these rows" } }
+            }
+        }
         @if let Some(problem) = problem { p.notice.error role="alert" { (problem) } }
         div.tablewrap.rows tabindex="0" role="region" aria-label="Rows" {
             table {

@@ -2056,10 +2056,93 @@ async fn a_second_condition_holds_everywhere_the_first_one_does() {
             && chart.contains("<td>Sea</td><td class=\"num\">1</td>")
     );
     assert!(chart.contains("<strong>city and part</strong> match "));
-    // A question cannot keep it, so it is not offered as one.
-    let asked = "/datasets/moves/questions";
-    assert!(!chart.contains(asked));
-    assert!(load(format!("/datasets/moves/chart?{one}")).await.body.contains(asked));
+    assert!(chart.contains("name=\"and_value\" value=\"Bolt\""));
+    assert!(chart.contains("/datasets/moves/questions"));
+
+    // A question saved from that chart answers with both conditions.
+    let both = [
+        ("column", "city"),
+        ("op", "eq"),
+        ("value", "Oslo"),
+        ("and_column", "part"),
+        ("and_op", "same"),
+        ("and_value", "bolt"),
+    ];
+    let mut question = vec![
+        ("question", "Oslo bolts"),
+        ("agg", "sum"),
+        ("measure", "qty"),
+        ("group", "city"),
+    ];
+    question.extend(both);
+    let saved = submit(&site, cookie, csrf, "/datasets/moves/questions", &question).await;
+    assert_eq!(saved.location(), "/datasets/moves/about?ok=question");
+    let id = site.state.accounts.questions("moves").unwrap()[0].id;
+    let account = site.state.accounts.verify("ada", ADMIN_PASSWORD).unwrap().unwrap();
+    let answer = crate::api::answer_question(&site.state, &account, "moves", id)
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(answer["answer"]["groups"][0]["value"], 3.0, "{answer}");
+
+    // So does a watch, started from the filtered table.
+    let table = load(format!("/datasets/moves?{two}")).await.body;
+    assert!(
+        table.contains(&format!("/datasets/moves/about?{kept}#watch")),
+        "{table}"
+    );
+    let about = load(format!("/datasets/moves/about?{two}")).await.body;
+    assert!(
+        about.contains("only at rows where city equals Oslo and part equals Bolt. "),
+        "{about}"
+    );
+    assert!(about.contains("name=\"and_value\" value=\"Bolt\""));
+    for (name, kind) in [("Little arrived", "total"), ("Once", "repeats")] {
+        let mut watch = vec![
+            ("name", name),
+            ("kind", kind),
+            ("agg", "sum"),
+            ("measure", "qty"),
+            ("when", "above"),
+            ("keys", "city"),
+            ("threshold", "2"),
+        ];
+        watch.extend(both);
+        let added = submit(&site, cookie, csrf, "/datasets/moves/watches", &watch).await;
+        assert_eq!(added.location(), "/datasets/moves/about?ok=watch");
+    }
+    let watches = site.state.accounts.watches(Some("moves")).unwrap();
+    let said = |name: &str| {
+        watches
+            .iter()
+            .find(|w| w.name == name)
+            .unwrap()
+            .message
+            .clone()
+            .unwrap()
+    };
+    assert!(
+        said("Little arrived").contains("Sum of qty (only rows where city equals Oslo and part equals bolt) is 3."),
+        "{}",
+        said("Little arrived")
+    );
+    assert!(said("Once").contains("0 combination(s)") || said("Once").contains("1 combination(s)"));
+    // A second condition alone counts, and a column that is gone is refused.
+    for (column, expected) in [("part", "ok=watch"), ("old", "error=watch")] {
+        let watch = [
+            ("name", "Blank"),
+            ("kind", "total"),
+            ("when", "above"),
+            ("threshold", "9"),
+            ("and_column", column),
+            ("and_op", "empty"),
+        ];
+        let added = submit(&site, cookie, csrf, "/datasets/moves/watches", &watch).await;
+        assert_eq!(added.location(), format!("/datasets/moves/about?{expected}"));
+    }
+    let blank = site.state.accounts.watches(Some("moves")).unwrap();
+    let blank = blank.iter().find(|w| w.name == "Blank").unwrap();
+    assert_eq!(blank.value, Some(1.0), "{:?}", blank.message);
 
     // A row of a pivot opens the rows its figures count.
     let pivot = load(format!(

@@ -68,6 +68,11 @@ A watch is a check that runs every hour and at start-up. Add one under
 | **The latest period changes little** | Number of rows by month | the latest period differs from the one before by at least that percentage |
 | **The latest period stays in its usual range** | Sum of `amount` by month | the latest period is outside the range the figure usually moves in, or the last 8 periods all sit above (or all below) its usual middle |
 
+A watch can look at part of a dataset, such as one city or one carrier.
+Filter the **Table** view, then select **Watch only these rows**. Its
+messages say which rows it looks at. A verified question keeps the filter
+of the chart it was saved from, both conditions if there are two.
+
 The **Watches** page lists every watch on datasets you can see, alerts
 first. Select **Check now** on the About view to run one straight away.
 

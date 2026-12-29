@@ -479,9 +479,8 @@ pub async fn chart(
             // A verified question keeps the values; it is saved from that view.
             // Saved questions keep the dataset's own columns: one drawn from
             // a calculated column could not be worked out again, so it is
-            // not offered until questions can keep formulas. Nor can they keep
-            // a second condition, and without it the answer would be another.
-            @if curator && problem.is_none() && show == Show::Value && calc.calc.is_empty() && calc.and.is_none() {
+            // not offered until questions can keep formulas.
+            @if curator && problem.is_none() && show == Show::Value && calc.calc.is_empty() {
                 (crate::curate::save_question_form(set, &signed.session.csrf, &current, &title))
             }
         }

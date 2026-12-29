@@ -31,10 +31,35 @@ type App = State<Arc<AppState>>;
 type Pairs = Vec<(String, String)>;
 
 /// Chart settings a verified question keeps.
-const QUESTION_KEYS: &[&str] = &["group", "agg", "measure", "bucket", "kind", "column", "op", "value"];
+const QUESTION_KEYS: &[&str] = &[
+    "group",
+    "agg",
+    "measure",
+    "bucket",
+    "kind",
+    "column",
+    "op",
+    "value",
+    "and_column",
+    "and_op",
+    "and_value",
+];
+/// The conditions that say which rows a question or watch looks at.
+const FILTER_KEYS: &[&str] = &["column", "op", "value", "and_column", "and_op", "and_value"];
 /// Settings a watch keeps.
 const WATCH_KEYS: &[&str] = &[
-    "agg", "measure", "when", "date", "bucket", "keys", "column", "op", "value",
+    "agg",
+    "measure",
+    "when",
+    "date",
+    "bucket",
+    "keys",
+    "column",
+    "op",
+    "value",
+    "and_column",
+    "and_op",
+    "and_value",
 ];
 /// Periods read when comparing the latest one with the one before.
 const MAX_PERIODS: u64 = 100_000;
@@ -88,17 +113,25 @@ fn bucket_of(code: Option<&str>) -> Bucket {
     }
 }
 
+/// The conditions a question or watch keeps, each as column, comparison and value.
+fn conditions(settings: &[(String, String)]) -> impl Iterator<Item = (&str, &str, &str)> {
+    FILTER_KEYS.chunks(3).filter_map(|keys| {
+        let column = setting(settings, keys[0])?;
+        let op = setting(settings, keys[1]).unwrap_or("eq");
+        Some((column, op, setting(settings, keys[2]).unwrap_or("")))
+    })
+}
+
 /// The filter a question or watch keeps, as filter text for the planners.
 fn filter_of(set: &EntitySet, settings: &[(String, String)]) -> Result<Option<String>, String> {
-    let Some(column) = setting(settings, "column") else {
-        return Ok(None);
-    };
-    let property = set
-        .property(column)
-        .ok_or_else(|| format!("The column {column} no longer exists."))?;
-    let op = setting(settings, "op").unwrap_or("eq");
-    let value = setting(settings, "value").unwrap_or("");
-    filter_expression(property, op, value).map(Some).map_err(str::to_string)
+    let mut all = Vec::new();
+    for (column, op, value) in conditions(settings) {
+        let property = set
+            .property(column)
+            .ok_or_else(|| format!("The column {column} no longer exists."))?;
+        all.push(filter_expression(property, op, value)?);
+    }
+    Ok((!all.is_empty()).then(|| all.join(" and ")))
 }
 
 /// "Sum of amount", "Number of rows", ...
@@ -114,14 +147,18 @@ fn what(settings: &[(String, String)]) -> String {
 }
 
 fn filter_words(settings: &[(String, String)]) -> String {
-    match setting(settings, "column") {
-        Some(column) => format!(
-            " (only rows where {column} {} {})",
-            setting(settings, "op").unwrap_or("eq"),
-            setting(settings, "value").unwrap_or("")
-        ),
-        None => String::new(),
+    let all: Vec<String> = conditions(settings)
+        .map(|(column, op, value)| {
+            let value = if table::needs_value(op) { value } else { "" };
+            format!("{column} {} {value}", table::comparison_words(op))
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    if all.is_empty() {
+        return String::new();
     }
+    format!(" (only rows where {})", all.join(" and "))
 }
 
 /// API summary options for a verified question's chart settings.
@@ -671,6 +708,12 @@ pub async fn about(
         })
         .collect();
     let profile = profile_section(&state, set, &numbers).await;
+    // Sent here by "Watch only these rows" on a filtered table.
+    let only: Pairs = FILTER_KEYS
+        .iter()
+        .filter_map(|key| Some((key.to_string(), query.get(*key)?.clone())))
+        .collect();
+    let only_words = filter_words(&only);
 
     let body = html! {
         p.crumbs { a href="/" { "Home" } " / " (set.name) }
@@ -778,10 +821,15 @@ pub async fn about(
             }
             @if curator {
                 (crate::learn::spot("watch", "open this, choose what to watch, and save it."))
-                details {
+                details #watch open[!only_words.is_empty()] {
                     summary { "Add a watch" }
                     form.stack method="post" action={ (base) "/watches" } {
                         input type="hidden" name="csrf" value=(csrf);
+                        @if !only_words.is_empty() {
+                            @for (key, value) in &only { input type="hidden" name=(key) value=(value); }
+                            p.notice { "This watch looks" (only_words.replacen(" (only rows", " only at rows", 1).trim_end_matches(')')) ". "
+                                a href={ (base) "/about#watch" } { "Watch every row instead" } }
+                        }
                         label for="wname" { "Name" }
                         input #wname name="name" required maxlength=(beam_accounts::MAX_TITLE_CHARS) placeholder="for example: Records reported twice";
                         label for="wkind" { "Check that" }
@@ -956,13 +1004,13 @@ pub async fn add_watch(
     };
     // Keep only what this kind of watch uses, so its description stays true.
     let used: &[&str] = match kind {
-        WatchKind::Total => &["agg", "measure", "when", "column", "op", "value"],
-        WatchKind::Change | WatchKind::Steady => &["agg", "measure", "date", "bucket", "column", "op", "value"],
-        WatchKind::Repeats => &["keys", "column", "op", "value"],
+        WatchKind::Total => &["agg", "measure", "when"],
+        WatchKind::Change | WatchKind::Steady => &["agg", "measure", "date", "bucket"],
+        WatchKind::Repeats => &["keys"],
     };
     let mut kept: Pairs = form
         .iter()
-        .filter(|(k, _)| used.contains(&k.as_str()))
+        .filter(|(k, _)| used.contains(&k.as_str()) || FILTER_KEYS.contains(&k.as_str()))
         .cloned()
         .collect();
     // Only real period codes, and each key column once, are stored.

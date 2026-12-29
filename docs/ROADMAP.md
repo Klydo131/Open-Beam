@@ -45,6 +45,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
 - [x] Ready-made checks for a freight invoice, goods received and a stock count
 - [x] Match by two columns together, such as an order and its part
 - [x] Filter by two conditions, kept by Chart, Pivot and downloads
+- [x] Watch only the rows a filter shows
 - [x] Share and stop sharing dataset by dataset; delete your own datasets
 - [x] Download the current view as Excel or CSV; Google Sheets import guidance
 - [x] Basic and Advanced modes in Settings; profile name and team
