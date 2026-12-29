@@ -1746,6 +1746,138 @@ fn day(days: i64) -> String {
 }
 
 #[tokio::test]
+async fn a_ready_made_check_suggests_columns_only_when_their_names_settle_it() {
+    let site = site(false, 100);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let load = |uri: String| {
+        let (site, bob) = (&site, &bob);
+        async move { get(site, &uri, Some(bob)).await.body }
+    };
+    // Before there is any data, it already says what to bring.
+    let start = load("/check".into()).await;
+    for (code, title) in [
+        ("freight", "A freight invoice"),
+        ("goods", "Goods received"),
+        ("stock", "A stock count"),
+    ] {
+        assert!(
+            start.contains(&format!("href=\"/check?kind={code}\"><strong>{title}</strong>")),
+            "{start}"
+        );
+        let page = load(format!("/check?kind={code}")).await;
+        assert!(page.contains("You need two files") && page.contains("Add a file"));
+    }
+    assert!(!load("/check?kind=%3Cb%3E".into()).await.contains("You need two files"));
+
+    // Each case: the job, both headers, a row for each, and what is picked:
+    // items, then amounts.
+    let cases = [
+        (
+            "freight",
+            "city,ShipmentNo,Agreed Price,weight",
+            "x,S1,10,5",
+            "city,Shipment number,invoice_number,Invoice Total,fuel",
+            "x,S1,77,12,1",
+            ["ShipmentNo", "Shipment_number", "Agreed_Price", "Invoice_Total"],
+        ),
+        // Two totals: the amounts stay open, and so does the other side's.
+        (
+            "freight",
+            "shipment,agreed",
+            "S1,10",
+            "shipment,net_total,gross_total",
+            "S1,10,12",
+            ["shipment", "shipment", "", ""],
+        ),
+        // One list names the shipment, the other the order.
+        (
+            "freight",
+            "shipment,agreed",
+            "S1,10",
+            "order_no,billed",
+            "S1,10",
+            ["", "", "agreed", "billed"],
+        ),
+        (
+            "goods",
+            "po_no,order_date,order_qty,unit_price",
+            "P1,2026-01-02,5,3",
+            "PO Number,received_by,received_qty,rejected_qty",
+            "P1,Al,4,1",
+            ["po_no", "PO_Number", "order_qty", "received_qty"],
+        ),
+        (
+            "stock",
+            "part,part_no,part_name,on_hand,unit_cost",
+            "a,1001,Bolt,5,2",
+            "part_no,count_number,counted",
+            "1001,1,4",
+            ["part_no", "part_no", "on_hand", "counted"],
+        ),
+        ("stock", "a,b", "x,5", "c,d", "x,4", ["", "", "", ""]),
+        // A name or a quantity is not a number to match by.
+        (
+            "goods",
+            "order,order_qty",
+            "1,5",
+            "order,qty",
+            "1,4",
+            ["order", "order", "order_qty", "qty"],
+        ),
+        (
+            "stock",
+            "part_name,on_hand",
+            "Bolt,5",
+            "part_name,counted",
+            "Bolt,4",
+            ["", "", "on_hand", "counted"],
+        ),
+    ];
+    for (n, (kind, first, row, second, other, picked)) in cases.iter().enumerate() {
+        let names = [format!("one_{n}"), format!("two_{n}")];
+        for (name, text) in names
+            .iter()
+            .zip([format!("{first}\n{row}\n"), format!("{second}\n{other}\n")])
+        {
+            let saved = upload(&site, &bob, &csrf, &format!("{name}.csv"), text.as_bytes(), name).await;
+            assert!(saved.location().starts_with("/datasets/"), "{name}: {}", saved.body);
+        }
+        let page = load(format!("/check?kind={kind}&first={}&second={}", names[0], names[1])).await;
+        for (id, want) in ["first_item", "second_item", "first_amount", "second_amount"]
+            .iter()
+            .zip(picked)
+        {
+            let field = page
+                .split(&format!("<select id=\"{id}\""))
+                .nth(1)
+                .unwrap()
+                .split("</select>")
+                .next()
+                .unwrap();
+            let got = field.split(" selected").next().filter(|_| field.contains(" selected"));
+            let got = got.map_or("", |before| {
+                before.rsplit("value=\"").next().unwrap().trim_end_matches('"')
+            });
+            assert_eq!(got, *want, "{kind} {n}, {id}: {field}");
+        }
+        let says = match (picked[0], picked[2]) {
+            ("", "") => "so choose them",
+            ("", _) => "so choose it in both lists",
+            (_, "") => "or only missing items are found",
+            _ => "a wrong column gives a wrong answer",
+        };
+        assert!(page.contains(says), "{n}: {says}");
+        let job = crate::jobs::job(kind).unwrap();
+        assert!(page.contains(job.advice) && page.contains(job.item), "{n}");
+    }
+    // The check itself is the same one, and is saved without the job.
+    let page = load("/check?kind=stock&first=one_4&second=two_4&first_item=part_no&second_item=part_no&first_amount=on_hand&second_amount=counted".into()).await;
+    assert!(page.contains("<strong>1</strong><span>different</span>"));
+    let saved = "name=\"settings\" value=\"first=one_4&amp;second=two_4&amp;first_item=part_no";
+    assert!(page.contains(saved) && !page.contains("columns are suggested"));
+}
+
+#[tokio::test]
 async fn a_time_limit_for_disputing_is_counted_from_the_date_of_each_bill() {
     let site = site(false, 100);
     let bob = sign_in(&site, "bob", USER_PASSWORD).await;

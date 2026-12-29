@@ -9,6 +9,20 @@ Much careful work comes down to laying one list beside another:
 | Stock in the system | Stock counted | Differences to count again |
 | Shipments sent | Proofs of delivery | Deliveries nobody has confirmed |
 
+## Start from a ready-made check
+
+Open **Check two lists** and select **A freight invoice**, **Goods received** or
+**A stock count**. It says which two files you need and what to look out for,
+then suggests the columns to compare.
+
+The suggestion comes from the English names of the columns, such as
+`shipment_no` or `Invoice Total`. Look at it before you select **Check**: a wrong
+column gives a wrong answer that looks right. When the names do not settle it,
+nothing is suggested and you choose.
+
+No difference to allow is suggested either. How much is too little to matter
+is for your company or your contract to say.
+
 ## Check them
 
 1. [Add both files](07-add-share-and-export.md#add-a-file) as datasets.

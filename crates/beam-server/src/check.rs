@@ -16,6 +16,7 @@ use crate::catalog;
 use crate::chart::format_number;
 use crate::export::{self, About, Kind, EXPORT_LIMIT};
 use crate::feed::{self, QueryFailure};
+use crate::jobs::{self, Job, JOBS};
 use crate::web::{check_csrf, layout, message_page, notice, page, redirect, require_signed_in};
 use axum::extract::{Form, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -118,7 +119,7 @@ fn allowance(text: &str) -> Option<Allowance> {
     }
 }
 
-fn is_number(edm: EdmType) -> bool {
+pub(crate) fn is_number(edm: EdmType) -> bool {
     matches!(
         edm,
         EdmType::Int32 | EdmType::Int64 | EdmType::Double | EdmType::Decimal { .. }
@@ -1202,6 +1203,30 @@ fn alike<'a>(
     })
 }
 
+/// What people check most, each a start with the columns suggested.
+fn job_cards() -> Markup {
+    html! {
+        section aria-labelledby="jobs" {
+            h2 #jobs { "What are you checking?" }
+            ul.cards { @for job in &JOBS { li {
+                a.card href={ "/check?kind=" (job.code) } { strong { (job.title) } span { (job.finds) } }
+            } } }
+        }
+    }
+}
+
+fn job_files(job: &Job) -> Markup {
+    html! {
+        section.panel.narrow aria-labelledby="job" {
+            h2 #job { (job.title) }
+            p { "You need two files, one row or more for each item:" }
+            ol { @for file in job.files { li { (file) } } }
+            p.hint { (job.advice) }
+            p { a href="/data/new" { "Add a file" } " · " a href="/check" { "Check something else" } }
+        }
+    }
+}
+
 fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again: bool) -> Markup {
     let all = |set: &EntitySet, numbers: bool| -> Vec<String> {
         set.properties
@@ -1214,9 +1239,13 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
         Some(value) => value.clone(),
         None => otherwise.to_string(),
     };
-    let item = alike(first, second, |p| matches!(p.edm, EdmType::String), "")
-        .or_else(|| alike(first, second, |p| !matches!(p.edm, EdmType::Boolean), ""))
-        .unwrap_or_default();
+    let job = jobs::job(chosen(choices, "kind"));
+    let item = match job {
+        Some(job) => job.items(first, second),
+        None => alike(first, second, |p| matches!(p.edm, EdmType::String), "")
+            .or_else(|| alike(first, second, |p| !matches!(p.edm, EdmType::Boolean), "")),
+    }
+    .unwrap_or_default();
     let item = (picked("first_item", item.0), picked("second_item", item.1));
     // Named alike, or the only number either list has.
     let only = |set: &EntitySet, item: &str| {
@@ -1224,10 +1253,19 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
         names.retain(|name| name != item);
         (names.len() == 1).then(|| names.remove(0))
     };
-    let amount = alike(first, second, |p| is_number(p.edm), &item.0)
-        .map(|(a, b)| (a.to_string(), b.to_string()))
-        .or_else(|| only(first, &item.0).zip(only(second, &item.1)))
-        .unwrap_or_default();
+    let amount = match job {
+        Some(job) => job.amounts(first, second).map(|(a, b)| (a.to_string(), b.to_string())),
+        None => alike(first, second, |p| is_number(p.edm), &item.0)
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .or_else(|| only(first, &item.0).zip(only(second, &item.1))),
+    }
+    .unwrap_or_default();
+    let suggested = match (item.0.is_empty(), amount.0.is_empty()) {
+        (false, false) => "The columns are suggested from their names. Look at them before you go on: a wrong column gives a wrong answer.",
+        (false, true) => "The names do not say which amounts to compare. Choose them too, or only missing items are found.",
+        (true, false) => "The names do not say which column names the item, so choose it in both lists. The amounts are suggested from their names.",
+        (true, true) => "The names do not say which columns to use, so choose them.",
+    };
     let field = |id: &str, set: &EntitySet, numbers: bool, value: &str| {
         let names = all(set, numbers);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1243,13 +1281,18 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
             input type="hidden" name="first" value=(first.name);
             input type="hidden" name="second" value=(second.name);
             h2 { "2. Match" }
-            fieldset {
-                legend { "What names the item, such as an order or part number?" }
-                (field("first_item", first, false, &item.0))
-                (field("second_item", second, false, &item.1))
+            @if let Some(job) = job {
+                input type="hidden" name="kind" value=(job.code);
+                @if !choices.contains_key("first_item") { p.notice { (suggested) } }
             }
             fieldset {
-                legend { "What should be equal, such as a quantity or an amount?" }
+                legend { (job.map_or("What names the item, such as an order or part number?", |job| job.item)) }
+                (field("first_item", first, false, &item.0))
+                (field("second_item", second, false, &item.1))
+                @if let Some(job) = job { p.hint { (job.advice) } }
+            }
+            fieldset {
+                legend { (job.map_or("What should be equal, such as a quantity or an amount?", |job| job.amount)) }
                 (field("first_amount", first, true, &picked("first_amount", &amount.0)))
                 (field("second_amount", second, true, &picked("second_amount", &amount.1)))
             }
@@ -1389,11 +1432,20 @@ async fn render(
         Step::Lists(first, second) => (Some((first, second)), String::new()),
         Step::Ready(check) => (Some((&check.first, &check.second)), check.settings()),
     };
+    let job = jobs::job(chosen(choices, "kind"));
+    let labels = job.map_or(
+        [
+            "First, such as what was agreed or ordered",
+            "Second, such as what was billed or received",
+        ],
+        |job| job.files,
+    );
     let steps = html! {
         form.panel.narrow method="get" action="/check" {
-            h2 { "1. Choose the two lists" }
-            (select("first", "First, such as what was agreed or ordered", &names, chosen(choices, "first"), "Choose…", true))
-            (select("second", "Second, such as what was billed or received", &names, chosen(choices, "second"), "Choose…", true))
+            h2 { @if job.is_none() && lists.is_none() { "Or choose any two lists" } @else { "1. Choose the two lists" } }
+            @if let Some(job) = job { input type="hidden" name="kind" value=(job.code); }
+            (select("first", labels[0], &names, chosen(choices, "first"), "Choose…", true))
+            (select("second", labels[1], &names, chosen(choices, "second"), "Choose…", true))
             div.actions { button.quiet[lists.is_some()] type="submit" { "Continue" } }
         }
         @if let Some((first, second)) = lists { (columns_form(first, second, choices, found.is_some())) }
@@ -1419,6 +1471,9 @@ async fn render(
             }
         }
         (crate::learn::spot("check", "choose the two lists, then Continue."))
+        @if matches!(step, Step::Start) {
+            @match job { Some(job) => (job_files(job)), None => (job_cards()) }
+        }
         @if names.len() < 2 {
             section.panel.narrow {
                 p { "You need two datasets to check, one for each list." }

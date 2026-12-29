@@ -15,6 +15,7 @@ mod developers;
 mod export;
 mod feed;
 mod fresh;
+mod jobs;
 mod learn;
 mod mcp;
 mod model;
