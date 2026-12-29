@@ -22,8 +22,10 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use beam_accounts::{Account, AccountError, Checked, Decision, SavedView, Standing, Verdict};
 use beam_accounts::{MAX_REASON_CHARS, MAX_VIEW_NAME_CHARS};
-use beam_odata::{plan_check, Allowance, Check, Claim, Decided, EdmType, EntitySet, Outcome, Property, Side, Which};
-use beam_odata::{ALIKE_WIDTH, CLAIMS, ITEM_WIDTH, TOTALS};
+use beam_odata::{
+    plan_check, Allowance, Check, Claim, Decided, EdmType, EntitySet, Limit, Outcome, Property, Side, Which,
+};
+use beam_odata::{ALIKE_WIDTH, CLAIMS, DEADLINES, ITEM_WIDTH, SOON, TOTALS};
 use maud::{html, Markup};
 use serde::Deserialize;
 use serde_json::Value;
@@ -44,12 +46,15 @@ const SAVED_UNDER: &str = "";
 /// Earlier decisions shown for one item, and reasons offered again.
 const EARLIER: usize = 5;
 const REASONS: usize = 10;
+/// Longest time limit, in days.
+const MAX_DAYS: u32 = 999;
 /// Longest item a decision can be kept about, in bytes.
 const MAX_KEY: usize = 500;
 
 /// What `show` in the address asks for.
 fn which(code: &str) -> Option<Which> {
     match code {
+        "soon" => Some(Which::Soon),
         "accepted" => Some(Which::Accepted),
         "disputed" => Some(Which::Disputed),
         code => Outcome::parse(code).map(Which::With),
@@ -58,6 +63,7 @@ fn which(code: &str) -> Option<Which> {
 
 fn code(which: Which) -> &'static str {
     match which {
+        Which::Soon => "soon",
         Which::Accepted => "accepted",
         Which::Disputed => "disputed",
         Which::With(outcome) => outcome.code(),
@@ -82,6 +88,8 @@ struct Chosen {
     /// As typed: `5` or `2%`.
     allow: String,
     allowance: Allowance,
+    /// The date in the second list that a time limit counts from, and days.
+    limit: Option<(String, u32)>,
 }
 
 /// How far the choices have come.
@@ -115,6 +123,15 @@ fn is_number(edm: EdmType) -> bool {
         edm,
         EdmType::Int32 | EdmType::Int64 | EdmType::Double | EdmType::Decimal { .. }
     )
+}
+
+fn is_date(edm: EdmType) -> bool {
+    matches!(edm, EdmType::Date | EdmType::DateTimeOffset)
+}
+
+/// Today in UTC, like every other date shown.
+fn today() -> String {
+    export::made_at().chars().take(10).collect()
 }
 
 /// How far the choices get, and what is wrong with them if they stop short.
@@ -154,7 +171,21 @@ fn read(state: &AppState, account: &Account, choices: &Choices) -> (Step, Option
         let why = "The difference to allow is a number such as 5, or a share such as 2%.";
         return (Step::Lists(first, second), Some(why));
     };
+    let limit = match (chosen(choices, "dated"), chosen(choices, "within")) {
+        ("", "") => None,
+        (dated, within) => {
+            let days = within.parse().ok().filter(|days| (1..=MAX_DAYS).contains(days));
+            match (column(&second, dated).filter(|c| is_date(c.1)), days) {
+                (Some(dated), Some(days)) => Some((dated.0, days)),
+                _ => {
+                    let why = "For a time limit, choose the date it counts from and how many days, up to 999. Or leave both out.";
+                    return (Step::Lists(first, second), Some(why));
+                }
+            }
+        }
+    };
     let check = Chosen {
+        limit,
         first,
         second,
         items: (first_item.0, second_item.0),
@@ -176,6 +207,11 @@ impl Chosen {
             side(&self.first, &self.items.0, a),
             side(&self.second, &self.items.1, b),
             self.allowance,
+            self.limit.as_ref().map(|(column, days)| Limit {
+                column,
+                days: *days,
+                today: today(),
+            }),
             &history.standing(),
         )
         .ok()
@@ -211,6 +247,10 @@ impl Chosen {
     /// The check as an address, always written the same way.
     fn settings(&self) -> String {
         let (a, b) = self.amounts.clone().unwrap_or_default();
+        let (dated, within) = match &self.limit {
+            Some((dated, days)) => (dated.clone(), days.to_string()),
+            None => Default::default(),
+        };
         let mut out = form_urlencoded::Serializer::new(String::new());
         for (key, value) in [
             ("first", &self.first.name),
@@ -220,6 +260,8 @@ impl Chosen {
             ("first_amount", &a),
             ("second_amount", &b),
             ("allow", &self.allow),
+            ("dated", &dated),
+            ("within", &within),
         ] {
             if !value.is_empty() {
                 out.append_pair(key, value);
@@ -324,6 +366,9 @@ struct Item {
     key: Option<String>,
     /// A decision about it was made on these same figures.
     stands: bool,
+    /// The last day to dispute it, and whether that has passed.
+    due: Option<String>,
+    late: bool,
 }
 
 impl Item {
@@ -348,10 +393,13 @@ fn item(row: Vec<Value>) -> Option<Item> {
         raw: [text(7), text(8)],
         key: text(9),
         stands: row[10].is_string(),
+        due: text(11),
+        late: row[12].as_bool().unwrap_or(false),
     })
 }
 
 struct Found {
+    deadlines: Option<Deadlines>,
     totals: [f64; TOTALS],
     disputes: Option<Disputes>,
     items: Vec<Item>,
@@ -418,6 +466,63 @@ async fn totals(state: &Arc<AppState>, plan: &Check) -> Result<[f64; TOTALS], Qu
     Ok(totals)
 }
 
+/// The time limits of a check that has them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deadlines {
+    /// The next day an open item can last be disputed.
+    pub next: Option<String>,
+    /// Open items whose limit ends within a week, and ones past it.
+    pub soon: f64,
+    pub late: f64,
+    /// The next such day of an item already disputed.
+    pub send_by: Option<String>,
+}
+
+impl Deadlines {
+    /// What presses, in words; empty when nothing does.
+    pub fn words(&self) -> String {
+        let count = |n: f64| {
+            if n == 1.0 {
+                "1 item".into()
+            } else {
+                format!("{} items", format_number(n))
+            }
+        };
+        let mut parts = Vec::new();
+        if let Some(next) = self.next.as_ref().filter(|_| self.soon > 0.0) {
+            parts.push(if self.soon == 1.0 {
+                format!("1 item can only be disputed until {next}.")
+            } else {
+                format!(
+                    "{} can only be disputed for a few more days, the first until {next}.",
+                    count(self.soon)
+                )
+            });
+        }
+        if self.late > 0.0 {
+            let is = if self.late == 1.0 { "is" } else { "are" };
+            parts.push(format!("{} {is} past the limit.", count(self.late)));
+        }
+        parts.join(" ")
+    }
+}
+
+async fn deadlines(state: &Arc<AppState>, check: &Chosen, plan: &Check) -> Result<Option<Deadlines>, QueryFailure> {
+    if check.limit.is_none() {
+        return Ok(None);
+    }
+    let rows = feed::run(state, plan.deadlines(), &plan.params, DEADLINES).await?;
+    let row = rows.first().ok_or(QueryFailure::Internal)?;
+    let number = |i: usize| row[i].as_f64().ok_or(QueryFailure::Rejected);
+    let day = |i: usize| row[i].as_str().map(str::to_string);
+    Ok(Some(Deadlines {
+        next: day(0),
+        soon: number(1)?,
+        late: number(2)?,
+        send_by: day(3),
+    }))
+}
+
 /// What came of everything ever disputed on a check.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Disputes {
@@ -473,6 +578,7 @@ pub struct Tally {
     /// those; the list has to be corrected.
     nameless: f64,
     pub disputes: Option<Disputes>,
+    pub deadlines: Option<Deadlines>,
 }
 
 impl Tally {
@@ -491,6 +597,7 @@ impl Tally {
             },
             nameless: f64::from(totals[12] > 0.0) + f64::from(totals[13] > 0.0),
             disputes,
+            deadlines: None,
         }
     }
 
@@ -542,7 +649,9 @@ pub async fn saved_checks(state: &Arc<AppState>, account: &Account) -> Vec<Saved
         // changes the engine generation: their number names one state of them.
         let ready = check.and_then(|check| {
             let made = state.accounts.decisions_made(check.checked(&check.basis())).ok()?;
-            Some((format!("{made} {}", check.settings()), Arc::new(check)))
+            // A limit comes nearer by the day.
+            let day = check.limit.as_ref().map_or(String::new(), |_| today());
+            Some((format!("{made} {day} {}", check.settings()), Arc::new(check)))
         });
         checks.push((view, ready));
     }
@@ -566,8 +675,12 @@ pub async fn saved_checks(state: &Arc<AppState>, account: &Account) -> Vec<Saved
                     let Ok(totals) = totals(&worker, &plan).await else {
                         continue;
                     };
-                    if let Ok(disputes) = disputes(&worker, &plan, &history).await {
-                        worker.remember_tally(key, generation, Tally::new(&totals, disputes));
+                    let Ok(disputes) = disputes(&worker, &plan, &history).await else {
+                        continue;
+                    };
+                    if let Ok(deadlines) = deadlines(&worker, &check, &plan).await {
+                        let tally = Tally::new(&totals, disputes);
+                        worker.remember_tally(key, generation, Tally { deadlines, ..tally });
                     }
                 }
                 drop(turn);
@@ -592,7 +705,13 @@ pub async fn saved_checks(state: &Arc<AppState>, account: &Account) -> Vec<Saved
         .collect()
 }
 
-async fn answer(state: &Arc<AppState>, plan: &Check, history: &History, which: Which) -> Result<Found, QueryFailure> {
+async fn answer(
+    state: &Arc<AppState>,
+    check: &Chosen,
+    plan: &Check,
+    history: &History,
+    which: Which,
+) -> Result<Found, QueryFailure> {
     let totals = totals(state, plan).await?;
     let alike = if totals[1] > 0.0 && totals[2] > 0.0 {
         feed::run(state, plan.alike(PAIRS), &plan.params, ALIKE_WIDTH)
@@ -606,6 +725,7 @@ async fn answer(state: &Arc<AppState>, plan: &Check, history: &History, which: W
     Ok(Found {
         totals,
         disputes: disputes(state, plan, history).await?,
+        deadlines: deadlines(state, check, plan).await?,
         items: items(state, plan, which, LISTED).await?,
         alike,
     })
@@ -649,6 +769,9 @@ fn result(check: &Chosen, found: &Found) -> Markup {
                             p.big { "Level: every difference is decided" }
                         }
                         (crate::today::progress(&tally))
+                        @if let Some(limits) = found.deadlines.as_ref().filter(|d| !d.words().is_empty()) {
+                            p.due { (limits.words()) @if limits.soon > 0.0 { " " a href={ "/check?" (check.settings()) "&show=soon#items" } { "Show what is urgent" } } }
+                        }
                         @if tally.only_nameless() { p.hint { "What is left are rows that name no item. Correct them in the list, then update its data." } }
                         @else if tally.open > 0.0 { p.hint { "The beam levels as you decide what to accept and what to dispute. " a href="#items" { "Start with the largest" } } }
                     }
@@ -817,6 +940,7 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
     let open = problems - accepted - disputed;
     let count = |which: Which| match which {
         Which::Open => open,
+        Which::Soon => found.deadlines.as_ref().map_or(0.0, |d| d.soon),
         Which::Accepted => accepted,
         Which::Disputed => disputed,
         Which::Problems => problems,
@@ -827,6 +951,7 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
     };
     let words = |which: Which| match which {
         Which::Open => "To look into".to_string(),
+        Which::Soon => format!("Limit within {SOON} days"),
         Which::Accepted => "Accepted".into(),
         Which::Disputed => "Disputed".into(),
         Which::Problems => "All that do not agree".into(),
@@ -850,6 +975,7 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                     } @else {
                         th.num scope="col" { "Rows in " (check.first.name) } th.num scope="col" { "Rows in " (check.second.name) }
                     }
+                    @if check.limit.is_some() { th scope="col" { "Dispute by" } }
                     th scope="col" { "Decision" }
                 } }
                 tbody { @for item in &found.items { tr {
@@ -868,6 +994,11 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                         td.num data-label=(if amounts { set.name.clone() } else { format!("Rows in {}", set.name) }) { (cell(item, i, amounts, set, column)) }
                     }
                     @if amounts { td.num data-label="Difference" { strong { (signed_number(item.difference)) } } }
+                    @if check.limit.is_some() { td data-label="Dispute by" { @match &item.due {
+                        _ if item.outcome == Outcome::Agree => {},
+                        Some(due) => { (due) @if item.late { br; span.muted { "past the limit" } } },
+                        None => span.muted { "no date" },
+                    } } }
                     @if let Some(all) = item.key.as_deref().and_then(|key| earlier.get(key)) { td.decision data-label="Decision" { (decided(check, item, all)) } } @else { td.decision {} }
                 } } }
             }
@@ -878,7 +1009,7 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
             h2.section { "Items" }
             @if view.recorded { p.notice.ok role="status" { "Recorded. " @if open == 0.0 { "Every difference has a decision." } @else { (format_number(open)) " left to look into." } } }
             nav.saved-views aria-label="Which items to show" {
-                @for which in [Which::Open, Which::Accepted, Which::Disputed].into_iter().chain(Outcome::ALL.map(Which::With)) {
+                @for which in [Which::Open, Which::Soon, Which::Accepted, Which::Disputed].into_iter().chain(Outcome::ALL.map(Which::With)) {
                     @if which == Which::Open || which == shown || count(which) > 0.0 {
                         a.quiet href={ "/check?" (settings) @if which != Which::Open { "&show=" (code(which)) } "#items" } aria-current=[(shown == which).then_some("true")] { (words(which)) " (" (format_number(count(which))) ")" }
                     }
@@ -917,13 +1048,13 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                 ", with decisions, reasons and names. They are for your own side."
                 @if amounts { " A difference is " (check.second.name) " less " (check.first.name) "." }
             }
-            @if let Some(disputes) = &found.disputes { (came_of(check, disputes)) }
+            @if let Some(disputes) = &found.disputes { (came_of(check, disputes, found.deadlines.as_ref().and_then(|d| d.send_by.as_deref()))) }
         }
     }
 }
 
 /// What came of the disputes, and the file to send the other side.
-fn came_of(check: &Chosen, disputes: &Disputes) -> Markup {
+fn came_of(check: &Chosen, disputes: &Disputes, send_by: Option<&str>) -> Markup {
     let amounts = check.amounts.is_some();
     let count = |n: f64| {
         if n == 1.0 {
@@ -962,7 +1093,10 @@ fn came_of(check: &Chosen, disputes: &Disputes) -> Markup {
                 div.actions {
                     a.button.quiet href={ "/check/excel?" (check.settings()) "&show=disputed&send=yes" } { "Download for the other side" }
                 }
-                p.hint { "Only the disputed items, both amounts and your reasons. No names of people, and nothing else you decided. Many contracts limit how long you can dispute a bill, so look up yours and send it in time." }
+                p.hint { "Only the disputed items, both amounts and your reasons. No names of people, and nothing else you decided. "
+                    @if let Some(day) = send_by { "The other side has to have it by " strong { (day) } ", when the next limit ends." }
+                    @else if check.limit.is_none() { "Many contracts limit how long you can dispute a bill. Set yours under Change this check." }
+                }
             }
         }
     }
@@ -1122,6 +1256,16 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
             label for="allow" { "Difference to allow (optional)" }
             input #allow name="allow" value=(picked("allow", "")) inputmode="text" maxlength="20" autocomplete="off" aria-describedby="allow-hint";
             p.hint #allow-hint { "An amount such as 5, or a share such as 2%." }
+            @let dates: Vec<&str> = second.properties.iter().filter(|p| is_date(p.edm)).map(|p| p.name.as_str()).collect();
+            @if !dates.is_empty() {
+                fieldset {
+                    legend { "Is there a time limit for disputing? (optional)" }
+                    (select("dated", &format!("Counted from this date in {}", second.name), &dates, &picked("dated", ""), "No limit", false))
+                    label for="within" { "Days" }
+                    input #within name="within" value=(picked("within", "")) inputmode="numeric" maxlength="3" autocomplete="off" aria-describedby="within-hint";
+                    p.hint #within-hint { "Your contract says how many, and from which date. You are told on the home page when one is about to end." }
+                }
+            }
             div.actions {
                 button.quiet[again] type="submit" { "Check" }
                 button.quiet type="submit" name="practice" value="ask" { "Guess first" }
@@ -1218,7 +1362,7 @@ async fn render(
                 guessed = made.and_then(Result::ok);
                 let answered = match History::of(state, check) {
                     Ok(history) => match check.plan(&history) {
-                        Some(plan) => answer(state, &plan, &history, shown)
+                        Some(plan) => answer(state, check, &plan, &history, shown)
                             .await
                             .map(|found| (found, history)),
                         None => Err(QueryFailure::Rejected),
@@ -1285,7 +1429,8 @@ async fn render(
             details.panel { summary { "Change this check" } (steps) }
         } @else if let (Step::Ready(check), Some((found, history))) = (&step, &found) {
             p { strong { (check.first.name) } " against " strong { (check.second.name) } ", matching " (check.items.0) " with " (check.items.1)
-                @if let Some((a, b)) = &check.amounts { ", comparing " (a) " with " (b) @if !check.allow.is_empty() { ", allowing " (check.allow) } } "." }
+                @if let Some((a, b)) = &check.amounts { ", comparing " (a) " with " (b) @if !check.allow.is_empty() { ", allowing " (check.allow) } }
+                @if let Some((dated, days)) = &check.limit { ", to dispute within " (days) " days of " (dated) } "." }
             @if let Some(guess) = &guessed { (compared(check, &found.totals, guess)) }
             (result(check, found))
             (list(check, found, history, &view, &signed.session.csrf))
@@ -1358,6 +1503,9 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
             column(format!("{first} rows"), EdmType::Double),
             column(format!("{second} rows"), EdmType::Double),
         ]);
+        if check.limit.is_some() {
+            columns.push(column("Dispute by".into(), EdmType::String));
+        }
         let decision = ["Decision", "Reason", "Decided by", "Decided on"];
         columns.extend(decision.map(|name| column(name.into(), EdmType::String)));
     }
@@ -1376,6 +1524,9 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
                 return row;
             }
             row.extend(item.rows.map(|n| Value::from(n as u64)));
+            if check.limit.is_some() {
+                row.push(item.due.clone().into());
+            }
             let latest = all.and_then(|all| all.first());
             row.extend(match latest {
                 Some(d) => {
@@ -1416,6 +1567,7 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
         description: Some(check.described()),
         filter: Some(match shown {
             Which::Problems | Which::Open => "items that do not agree".into(),
+            Which::Soon => format!("items whose time limit ends within {SOON} days"),
             Which::Accepted => "items accepted".into(),
             Which::Disputed => "items disputed".into(),
             Which::With(outcome) => check.words(outcome).to_lowercase(),

@@ -81,11 +81,25 @@ pub struct Claim {
     pub at: String,
 }
 
+/// How long an item can be disputed, counted from a date in the second list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limit<'a> {
+    pub column: &'a str,
+    pub days: u32,
+    /// `2026-12-29`.
+    pub today: String,
+}
+
+/// Days before a limit when it starts to press.
+pub const SOON: u32 = 7;
+
 /// Which items to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
     /// Not agreeing, and without a decision that stands.
     Open,
+    /// Open, with a limit that ends within [`SOON`] days.
+    Soon,
     Accepted,
     Disputed,
     /// Not agreeing, decided or not.
@@ -97,6 +111,7 @@ impl Which {
     fn condition(self) -> String {
         match self {
             Which::Open => "outcome <> 'agree' AND stands IS NULL".into(),
+            Which::Soon => format!("{} AND soon", Which::Open.condition()),
             Which::Accepted => "outcome <> 'agree' AND stands = 'accept'".into(),
             Which::Disputed => "outcome <> 'agree' AND stands = 'dispute'".into(),
             Which::Problems => "outcome <> 'agree'".into(),
@@ -109,14 +124,18 @@ impl Which {
 pub const TOTALS: usize = 20;
 /// Values in a row of [`Check::items`]: item, outcome, rows in each list,
 /// amount in each, difference, what to look the rows up by in each, the
-/// key it is matched by, and whether a decision about it stands.
-pub const ITEM_WIDTH: usize = 11;
+/// key it is matched by, whether a decision about it stands, the last day
+/// to dispute it, and whether that day has passed.
+pub const ITEM_WIDTH: usize = 13;
 /// Values in a row of [`Check::alike`]: an item only in the first list, and
 /// one only in the second that differs in signs or leading zeros alone.
 pub const ALIKE_WIDTH: usize = 2;
 
 /// Values in the row of [`Check::claims`].
 pub const CLAIMS: usize = 8;
+
+/// Values in the row of [`Check::deadlines`].
+pub const DEADLINES: usize = 4;
 
 /// SQL that answers one check. Each statement reads both lists again.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +167,7 @@ fn is_number(edm: EdmType) -> bool {
     )
 }
 
-fn grouped(side: Side) -> Result<String, QueryError> {
+fn grouped(side: Side, date: Option<&str>) -> Result<String, QueryError> {
     let find = |name: &str| {
         side.set
             .property(name)
@@ -165,25 +184,42 @@ fn grouped(side: Side) -> Result<String, QueryError> {
             quote_ident(&amount.name)
         }
     };
+    let date = match date {
+        None => "CAST(NULL AS DATE)".to_string(),
+        Some(name) => {
+            let date = find(name)?;
+            if !matches!(date.edm, EdmType::Date | EdmType::DateTimeOffset) {
+                return Err(QueryError::InvalidValue("date"));
+            }
+            format!("CAST({} AS DATE)", quote_ident(&date.name))
+        }
+    };
+    // Of several rows, the one whose time runs out first.
     Ok(format!(
         "SELECT k, min(trim(raw)) AS item, CASE WHEN count(DISTINCT raw) = 1 THEN min(raw) END AS raw, \
-         count(*) AS n, CAST(sum(amount) AS DOUBLE) AS v \
-         FROM (SELECT raw, nullif(upper(trim(raw)), '') AS k, amount \
-         FROM (SELECT {} AS raw, {amount} AS amount FROM {})) GROUP BY k",
+         count(*) AS n, CAST(sum(amount) AS DOUBLE) AS v, min(day) AS day \
+         FROM (SELECT raw, nullif(upper(trim(raw)), '') AS k, amount, day \
+         FROM (SELECT {} AS raw, {amount} AS amount, {date} AS day FROM {})) GROUP BY k",
         read(&item.name, item.edm),
         side.set.from_sql()
     ))
 }
 
-pub fn plan_check(first: Side, second: Side, allowance: Allowance, decided: &[Decided]) -> Result<Check, QueryError> {
+pub fn plan_check(
+    first: Side,
+    second: Side,
+    allowance: Allowance,
+    limit: Option<Limit>,
+    decided: &[Decided],
+) -> Result<Check, QueryError> {
     if first.amount.is_some() != second.amount.is_some() {
         return Err(QueryError::InvalidValue("amount"));
     }
-    let (limit, share) = match allowance {
+    let (most, share) = match allowance {
         Allowance::Amount(value) => (value, 0.0),
         Allowance::Share(value) => (0.0, value),
     };
-    if !(limit.is_finite() && share.is_finite() && limit >= 0.0 && share >= 0.0) {
+    if !(most.is_finite() && share.is_finite() && most >= 0.0 && share >= 0.0) {
         return Err(QueryError::InvalidValue("allowance"));
     }
     let decided = Value::from_iter(decided.iter().map(|d| {
@@ -202,26 +238,33 @@ pub fn plan_check(first: Side, second: Side, allowance: Allowance, decided: &[De
     // Sums of decimals are off by a hair in floating point; a difference
     // beyond the ninth digit is that, not a discrepancy.
     let matched = format!(
-        "WITH p AS (SELECT unnest(from_json(?, \
+        "WITH n AS (SELECT CAST(? AS DATE) AS today), p AS (SELECT unnest(from_json(?, \
          '[{{\"k\":\"VARCHAR\",\"o\":\"VARCHAR\",\"s\":\"VARCHAR\",\"va\":\"DOUBLE\",\"vb\":\"DOUBLE\"}}]')) AS d), \
          a AS ({}), b AS ({}), m AS (SELECT coalesce(a.item, b.item) AS item, coalesce(a.k, b.k) AS k, \
          a.raw AS ra, b.raw AS rb, coalesce(a.n, 0) AS na, coalesce(b.n, 0) AS nb, a.v AS va, b.v AS vb, \
-         coalesce(b.v, 0) - coalesce(a.v, 0) AS d, \
+         coalesce(b.v, 0) - coalesce(a.v, 0) AS d, b.day + {} AS due, \
          CASE WHEN a.n IS NULL THEN 'second' WHEN b.n IS NULL THEN 'first' \
          WHEN (a.v IS NULL) <> (b.v IS NULL) OR abs(b.v - a.v) > \
          CAST(? AS DOUBLE) + CAST(? AS DOUBLE) * abs(a.v) + 1e-9 * greatest(abs(a.v), abs(b.v)) \
          THEN 'different' ELSE 'agree' END AS outcome \
          FROM a FULL JOIN b ON a.k = b.k), \
-         j AS (SELECT m.*, CASE WHEN p.d.o = m.outcome AND {} AND {} THEN p.d.s END AS stands \
-         FROM m LEFT JOIN p ON p.d.k = m.k)",
-        grouped(first)?,
-        grouped(second)?,
+         j AS (SELECT m.*, CASE WHEN p.d.o = m.outcome AND {} AND {} THEN p.d.s END AS stands, \
+         due BETWEEN today AND today + {SOON} AS soon, due < today AS late \
+         FROM m CROSS JOIN n LEFT JOIN p ON p.d.k = m.k)",
+        grouped(first, None)?,
+        grouped(second, limit.as_ref().map(|l| l.column))?,
+        limit.as_ref().map_or(0, |l| l.days),
         same("va"),
         same("vb")
     );
     Ok(Check {
         matched,
-        params: vec![Literal::Text(decided), Literal::Float(limit), Literal::Float(share)],
+        params: vec![
+            limit.map_or(Literal::Null, |l| Literal::Text(l.today)),
+            Literal::Text(decided),
+            Literal::Float(most),
+            Literal::Float(share),
+        ],
     })
 }
 
@@ -260,6 +303,22 @@ impl Check {
         ]
         .map(|f| format!("CAST(coalesce({f}, 0) AS DOUBLE)"));
         format!("{} SELECT {} FROM j", self.matched, figures.join(", "))
+    }
+
+    /// One row: the next day an open item can last be disputed, how many of
+    /// them end within [`SOON`] days and how many are past; then the next
+    /// such day of an item already disputed.
+    pub fn deadlines(&self) -> String {
+        let open = Which::Open.condition();
+        let disputed = Which::Disputed.condition();
+        format!(
+            "{} SELECT CAST(min(due) FILTER (WHERE {open} AND NOT late) AS VARCHAR), \
+             CAST(count(*) FILTER (WHERE {}) AS DOUBLE), \
+             CAST(count(*) FILTER (WHERE {open} AND late) AS DOUBLE), \
+             CAST(min(due) FILTER (WHERE {disputed} AND NOT late) AS VARCHAR) FROM j",
+            self.matched,
+            Which::Soon.condition()
+        )
     }
 
     /// What came of `claims`, and the values to bind. One row: items that
@@ -306,7 +365,8 @@ impl Check {
 
     fn select_items(&self, condition: &str, limit: u64) -> String {
         format!(
-            "{} SELECT item, outcome, CAST(na AS DOUBLE), CAST(nb AS DOUBLE), va, vb, round(d, 6), ra, rb, k, stands \
+            "{} SELECT item, outcome, CAST(na AS DOUBLE), CAST(nb AS DOUBLE), va, vb, round(d, 6), ra, rb, k, stands, \
+             CAST(due AS VARCHAR), late \
              FROM j WHERE {condition} ORDER BY abs(d) DESC, item NULLS LAST, outcome LIMIT {limit}",
             self.matched
         )

@@ -98,8 +98,23 @@ both amounts, the difference and your reasons. It leaves out who decided, and
 everything you accepted or asked. The reasons are in your own words, so read
 them once more before you send it.
 
-Many contracts, and some laws, limit how long you can dispute a bill. Look up
-yours. Your home page keeps each saved check's disputes in view until then.
+Your home page keeps each saved check's disputes in view.
+
+### Set the time limit
+
+Many contracts, and some laws, limit how long you can dispute a bill. If the
+second list has a date column, choose it under **Is there a time limit for
+disputing?** and type the days your contract gives you. Each item then shows the
+last day to dispute it, counted from its own date, so next week's file has its
+own limits without setting anything again.
+
+- In the last 7 days, items are listed under **Limit within 7 days**, and a saved
+  check moves to the top of your home page, above larger amounts.
+- An item on several rows counts from its oldest date. An item without a date, or
+  one missing from the second list, has no limit shown.
+- Contracts count differently: from the invoice date, from the day you received
+  it, or in working days. Open Beam counts calendar days in UTC, and the last day
+  counts as in time. If you are unsure, type fewer days.
 
 ## Next week
 

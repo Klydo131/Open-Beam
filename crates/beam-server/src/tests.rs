@@ -1725,6 +1725,123 @@ async fn checks_that_count_different_things_are_not_added_up() {
     );
 }
 
+/// The day `days` from today, as people write it in a list.
+fn day(days: i64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let seconds = now.unwrap().as_secs().checked_add_signed(days * 86_400).unwrap();
+    crate::net::rfc3339(seconds)[..10].to_string()
+}
+
+#[tokio::test]
+async fn a_time_limit_for_disputing_is_counted_from_the_date_of_each_bill() {
+    let site = site(false, 100);
+    let bob = sign_in(&site, "bob", USER_PASSWORD).await;
+    let agreed = "order,price\nA,10\nB,10\nC,10\nD,10\nE,10\nF,10\n";
+    // Limits of 30 days: A ends today, B in 7 days, C in 8, D ended
+    // yesterday, E agrees, F is billed twice and the older bill counts.
+    let bill = |ago: i64| day(-ago);
+    let billed = format!(
+        "order,charged,billed_on\nA,11,{}\nB,12,{}\nC,900,{}\nD,13,{}\nE,10,{}\nF,5,{}\nF,9,{}\nG,3,\n",
+        bill(30),
+        bill(23),
+        bill(22),
+        bill(31),
+        bill(29),
+        bill(25),
+        bill(1)
+    );
+    upload(&site, &bob.0, &bob.1, "agreed.csv", agreed.as_bytes(), "agreed").await;
+    upload(&site, &bob.0, &bob.1, "billed.csv", billed.as_bytes(), "billed").await;
+    let load = |uri: String| {
+        let (site, cookie) = (&site, &bob.0);
+        async move { get(site, &uri, Some(cookie)).await.body }
+    };
+    assert!(load("/check?first=agreed&second=billed".into())
+        .await
+        .contains("<option value=\"billed_on\">"));
+    for wrong in [
+        "&dated=billed_on",
+        "&within=30",
+        "&dated=charged&within=30",
+        "&dated=billed_on&within=0",
+        "&dated=billed_on&within=-3",
+    ] {
+        let page = get(&site, &format!("/check?{CHECK}{wrong}"), Some(&bob.0)).await;
+        assert!(
+            page.status == StatusCode::BAD_REQUEST && page.body.contains("For a time limit"),
+            "{wrong}"
+        );
+    }
+
+    let limited = format!("{CHECK}&dated=billed_on&within=30");
+    let page = load(format!("/check?{limited}")).await;
+    let words = format!(
+        "3 items can only be disputed for a few more days, the first until {}. 1 item is past the limit.",
+        day(0)
+    );
+    assert!(page.contains(&words), "{page}");
+    assert!(page.contains("Limit within 7 days (3)") && page.contains("no date") && page.contains("past the limit"));
+    let soon = check_rows(&site, &bob.0, &format!("{limited}&show=soon")).await;
+    let by: Vec<(&str, &str)> = soon[1..].iter().map(|r| (r[0].as_str(), r[7].as_str())).collect();
+    assert_eq!(soon[0][7], "Dispute by");
+    let (a, b, f) = (day(0), day(7), day(5));
+    assert_eq!(by, [("F", f.as_str()), ("B", b.as_str()), ("A", a.as_str())]);
+
+    // On the home page a limit comes before a larger amount.
+    submit(
+        &site,
+        &bob.0,
+        &bob.1,
+        "/check/save",
+        &[("name", "Large"), ("settings", CHECK)],
+    )
+    .await;
+    upload(
+        &site,
+        &bob.0,
+        &bob.1,
+        "few.csv",
+        format!("order,charged,billed_on\nA,11,{a}\n").as_bytes(),
+        "few",
+    )
+    .await;
+    upload(&site, &bob.0, &bob.1, "one.csv", b"order,price\nA,10\n", "one").await;
+    let small = limited
+        .replace("agreed", "one")
+        .replace("billed&", "few&")
+        .replace("within=30", "within=2");
+    submit(
+        &site,
+        &bob.0,
+        &bob.1,
+        "/check/save",
+        &[("name", "Small"), ("settings", &small)],
+    )
+    .await;
+    let home = load("/".into()).await;
+    let at = |what: &str| home.find(what).unwrap_or_else(|| panic!("{what} in {home}"));
+    assert!(at("<strong>Small</strong>") < at("<strong>Large</strong>") && home.contains("Time limits come first."));
+    assert!(home.contains(&format!("1 item can only be disputed until {}.", day(2))));
+
+    // Disputed in time, it no longer presses, but still has to be sent.
+    let page = load(format!("/check?{small}")).await;
+    let fields = [
+        ("settings", small.as_str()),
+        ("show", "soon"),
+        ("verdict", "dispute"),
+        ("reason", "Too much"),
+    ];
+    let tick = tick_of(&page, "A");
+    let fields: Vec<_> = fields.into_iter().chain([("item", tick.as_str())]).collect();
+    submit(&site, &bob.0, &bob.1, "/check/decide", &fields).await;
+    let home = load("/".into()).await;
+    assert!(!home.contains("can only be disputed") && home.contains(&format!("The next limit ends on {}", day(2))));
+    let page = load(format!("/check?{small}")).await;
+    assert!(page.contains(&format!("The other side has to have it by <strong>{}</strong>", day(2))));
+    let sent = load(format!("/check/csv?{small}&send=yes")).await;
+    assert!(!sent.contains("Dispute by") && sent.contains("Too much"));
+}
+
 #[tokio::test]
 async fn choices_that_make_no_check_are_explained() {
     let site = site(false, 100);

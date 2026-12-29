@@ -552,3 +552,6 @@ form.panel input + fieldset { margin-top: 1.1rem; }
 .outcomes .good strong { color: var(--ok); }
 .outcomes span { color: var(--muted); font-size: 0.9rem; }
 .saved-views + .panel, .after { margin-top: 1rem; }
+.due { margin: 0.2rem 0; color: var(--danger); font-weight: 600; }
+.matter-what .due { font-size: 0.95rem; }
+.hint + fieldset { margin-top: 1.25rem; }

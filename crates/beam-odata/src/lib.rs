@@ -20,7 +20,8 @@ pub mod formula;
 /// stops the engine for everyone. Every join is cut to this length.
 pub const MAX_TEXT: usize = 10_000;
 pub use check::{
-    plan_check, Allowance, Check, Claim, Decided, Outcome, Side, Which, ALIKE_WIDTH, CLAIMS, ITEM_WIDTH, TOTALS,
+    plan_check, Allowance, Check, Claim, Decided, Limit, Outcome, Side, Which, ALIKE_WIDTH, CLAIMS, DEADLINES,
+    ITEM_WIDTH, SOON, TOTALS,
 };
 pub use filter::{Expr, FilterError};
 pub use metadata::{metadata_xml, service_document};

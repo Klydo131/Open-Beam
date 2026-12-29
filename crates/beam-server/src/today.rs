@@ -17,6 +17,7 @@ use crate::check::{Saved, Tally};
 use crate::web::icon;
 use beam_accounts::{Draft, WatchStatus};
 use maud::{html, Markup};
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// How far the beam leans when nothing has been decided, in degrees.
@@ -70,6 +71,10 @@ fn things(n: f64) -> String {
 
 /// One thing that needs someone.
 struct Matter {
+    /// A time limit is about to end, which comes before any amount.
+    pressing: bool,
+    /// What the limits say, if anything.
+    due: String,
     /// The money at stake; what has none comes after what has.
     worth: f64,
     tone: &'static str,
@@ -83,6 +88,8 @@ struct Matter {
 
 fn matters(state: &AppState, checks: &[Saved], entries: &[Entry], drafts: &[Draft]) -> Vec<Matter> {
     let plain = |tone, icon, title: &str, says: String, href, act| Matter {
+        pressing: false,
+        due: String::new(),
         worth: 0.0,
         tone,
         icon,
@@ -99,6 +106,8 @@ fn matters(state: &AppState, checks: &[Saved], entries: &[Entry], drafts: &[Draf
         match &check.tally {
             Ok(Some(tally)) if tally.open == 0.0 => {}
             Ok(Some(tally)) => out.push(Matter {
+                pressing: tally.deadlines.as_ref().is_some_and(|d| d.soon > 0.0),
+                due: tally.deadlines.as_ref().map_or(String::new(), |d| d.words()),
                 worth: tally.open_size,
                 tone: "money",
                 icon: "check",
@@ -109,7 +118,10 @@ fn matters(state: &AppState, checks: &[Saved], entries: &[Entry], drafts: &[Draf
                     format!("{} to look into, {}", things(tally.open), check.lists)
                 },
                 tally: Some(tally.clone()),
-                href: format!("{href}#result"),
+                href: match &tally.deadlines {
+                    Some(d) if d.soon > 0.0 => format!("{href}&show=soon#items"),
+                    _ => format!("{href}#result"),
+                },
                 act: "Look into it",
             }),
             Ok(None) => out.push(plain(
@@ -130,7 +142,11 @@ fn matters(state: &AppState, checks: &[Saved], entries: &[Entry], drafts: &[Draf
             )),
         }
     }
-    out.sort_by(|a, b| b.worth.total_cmp(&a.worth));
+    out.sort_by(|a, b| {
+        (b.pressing, b.worth)
+            .partial_cmp(&(a.pressing, a.worth))
+            .unwrap_or(Ordering::Equal)
+    });
     for watch in state.accounts.watches(None).unwrap_or_default() {
         let Some(entry) = entries.iter().find(|e| e.set.name.eq_ignore_ascii_case(&watch.dataset)) else {
             continue;
@@ -189,7 +205,7 @@ pub async fn desk(state: &Arc<AppState>, signed: &Signed, entries: &[Entry], dra
                         }
                     }
                     p.lede {
-                        @if let [first, more @ ..] = &worth[..] { "Differences " @if more.is_empty() { "of " strong { (format_number(*first)) } } @else { "in " (worth.len()) " checks" } " are still to be decided. The largest come first." @if working { " Some checks are still being worked out." } }
+                        @if let [first, more @ ..] = &worth[..] { "Differences " @if more.is_empty() { "of " strong { (format_number(*first)) } } @else { "in " (worth.len()) " checks" } " are still to be decided. " @if matters[0].pressing { "Time limits come first." } @else { "The largest come first." } @if working { " Some checks are still being worked out." } }
                         @else if working { "Your checks are still being worked out. Open this page again in a moment." }
                         @else if checks.is_empty() { "Put two lists side by side, such as an invoice and the agreed prices. Open Beam finds what is missing, what differs and what it is worth." }
                         @else if matters.is_empty() { "Every difference in your checks has been decided, and no watch has found anything." }
@@ -209,6 +225,7 @@ pub async fn desk(state: &Arc<AppState>, signed: &Signed, entries: &[Entry], dra
                     div.matter-what {
                         strong { (matter.title) }
                         span { (matter.says) }
+                        @if !matter.due.is_empty() { p.due { (matter.due) } }
                         @if let Some(tally) = &matter.tally { (progress(tally)) }
                     }
                     @if matter.worth > 0.0 { div.matter-worth { strong { (format_number(matter.worth)) } span { "in differences" } } }
@@ -245,6 +262,7 @@ fn with_the_other_side(checks: &[Saved]) -> Markup {
                             (things(d.waiting)) " waiting for a correction"
                             @if d.waiting_size > 0.0 { ", " (format_number(d.waiting_size)) " in differences" }
                             @if let Some(since) = &d.since { ", the first since " (since) }
+                            @if let Some(day) = check.tally.as_ref().ok().and_then(|t| t.as_ref()?.deadlines.as_ref()?.send_by.as_ref()) { ". The next limit ends on " (day) }
                         } @else { "Nothing is waiting for a correction" }
                     }
                 }

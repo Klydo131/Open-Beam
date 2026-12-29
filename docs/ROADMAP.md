@@ -41,6 +41,7 @@ Milestones are ordered. Each one should leave the project usable on its own.
       again when the item comes back
 - [x] Follow disputes: what is waiting and since when, what was corrected, and a
       file for the other side
+- [x] Time limits for disputing, counted from the date of each bill
 - [x] Share and stop sharing dataset by dataset; delete your own datasets
 - [x] Download the current view as Excel or CSV; Google Sheets import guidance
 - [x] Basic and Advanced modes in Settings; profile name and team
