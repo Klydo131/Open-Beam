@@ -64,6 +64,8 @@ files waiting for your review. Your datasets come below. Select **sales**.
 
 - Select a column heading to sort by it. Select it again to reverse the order.
 - Use **Show rows where** to filter, for example `region` *equals* `Europe`.
+  In Advanced mode, a second condition can follow after **and**. Chart, Pivot
+  and downloads keep both.
 - Use **Next** and **Previous** to page through large tables.
 
 ![A dataset shown as a table with a filter applied](../images/screens/table.png)

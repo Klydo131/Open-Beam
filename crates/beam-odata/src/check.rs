@@ -127,8 +127,9 @@ pub const TOTALS: usize = 20;
 /// Values in a row of [`Check::items`]: item, outcome, rows in each list,
 /// amount in each, difference, what to look the rows up by in each, the
 /// key it is matched by, whether a decision about it stands, the last day
-/// to dispute it, and whether that day has passed.
-pub const ITEM_WIDTH: usize = 13;
+/// to dispute it, whether that day has passed, and the second column to look
+/// the rows up by in each.
+pub const ITEM_WIDTH: usize = 15;
 /// Values in a row of [`Check::alike`]: an item only in the first list, and
 /// one only in the second that differs in signs or leading zeros alone.
 pub const ALIKE_WIDTH: usize = 2;
@@ -211,9 +212,9 @@ fn grouped(side: Side, date: Option<&str>) -> Result<String, QueryError> {
     };
     // Of several rows, the one whose time runs out first.
     Ok(format!(
-        "SELECT k, min(label) AS item, CASE WHEN count(DISTINCT raw) = 1 THEN min(raw) END AS raw, \
+        "SELECT k, min(label) AS item, min(raw) AS raw, min(also) AS also, \
          count(*) AS n, CAST(sum(amount) AS DOUBLE) AS v, min(day) AS day \
-         FROM (SELECT raw, {label} AS label, nullif({key}, '') AS k, amount, day \
+         FROM (SELECT raw, also, {label} AS label, nullif({key}, '') AS k, amount, day \
          FROM (SELECT {} AS raw, {also} AS also, {amount} AS amount, {date} AS day FROM {})) GROUP BY k",
         read(&item.name, item.edm),
         side.set.from_sql()
@@ -256,7 +257,7 @@ pub fn plan_check(
         "WITH n AS (SELECT CAST(? AS DATE) AS today), p AS (SELECT unnest(from_json(?, \
          '[{{\"k\":\"VARCHAR\",\"o\":\"VARCHAR\",\"s\":\"VARCHAR\",\"va\":\"DOUBLE\",\"vb\":\"DOUBLE\"}}]')) AS d), \
          a AS ({}), b AS ({}), m AS (SELECT coalesce(a.item, b.item) AS item, coalesce(a.k, b.k) AS k, \
-         a.raw AS ra, b.raw AS rb, coalesce(a.n, 0) AS na, coalesce(b.n, 0) AS nb, a.v AS va, b.v AS vb, \
+         a.raw AS ra, b.raw AS rb, a.also AS oa, b.also AS ob, coalesce(a.n, 0) AS na, coalesce(b.n, 0) AS nb, a.v AS va, b.v AS vb, \
          coalesce(b.v, 0) - coalesce(a.v, 0) AS d, b.day + {} AS due, \
          CASE WHEN a.n IS NULL THEN 'second' WHEN b.n IS NULL THEN 'first' \
          WHEN (a.v IS NULL) <> (b.v IS NULL) OR abs(b.v - a.v) > \
@@ -381,7 +382,7 @@ impl Check {
     fn select_items(&self, condition: &str, limit: u64) -> String {
         format!(
             "{} SELECT item, outcome, CAST(na AS DOUBLE), CAST(nb AS DOUBLE), va, vb, round(d, 6), ra, rb, k, stands, \
-             CAST(due AS VARCHAR), late \
+             CAST(due AS VARCHAR), late, oa, ob \
              FROM j WHERE {condition} ORDER BY abs(d) DESC, item NULLS LAST, outcome LIMIT {limit}",
             self.matched
         )

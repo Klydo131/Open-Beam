@@ -1908,7 +1908,6 @@ async fn a_missing_part_does_not_hide_behind_an_extra_one_on_the_same_order() {
         "{page}"
     );
     assert!(page.contains("matching po with po_no and part with sku"));
-    assert!(page.contains("An amount opens every row with the same po."));
     let rows = check_rows(&site, cookie, &two).await;
     let mut found: Vec<(&str, &str)> = rows[1..].iter().map(|r| (r[0].as_str(), r[1].as_str())).collect();
     found.sort();
@@ -1922,6 +1921,37 @@ async fn a_missing_part_does_not_hide_behind_an_extra_one_on_the_same_order() {
     ];
     assert_eq!(found, want);
     assert!(load(format!("/check?{two}&show=agree")).await.contains("P3 · –"));
+
+    // Every amount opens exactly its own rows, however they are written.
+    let agreed = load(format!("/check?{two}&show=agree")).await;
+    let mut seen = Vec::new();
+    for page in [&page, &agreed] {
+        for row in page.split("<tr>").skip(1).filter(|row| row.contains("and_column=")) {
+            let item = row
+                .split("</label>")
+                .next()
+                .unwrap()
+                .rsplit('>')
+                .next()
+                .unwrap()
+                .trim()
+                .to_string();
+            for link in row.split("href=\"/datasets/").skip(1) {
+                let link = link.split('"').next().unwrap().replace("&amp;", "&");
+                let (name, query) = link.split_once('?').unwrap();
+                let csv = load(format!("/datasets/{name}/export.csv?{query}")).await;
+                seen.push((item.clone(), name.to_string(), csv.lines().count() - 1));
+            }
+        }
+    }
+    seen.sort();
+    let counts: Vec<(&str, usize)> = seen.iter().map(|(_, name, rows)| (name.as_str(), *rows)).collect();
+    // Bolt and nut of P1, P2 in two rows and one, P3 without a part, and X.
+    assert_eq!(counts.len(), 10, "{seen:?}");
+    assert_eq!(counts.iter().filter(|c| **c == ("ordered", 2)).count(), 1, "{seen:?}");
+    assert_eq!(counts.iter().filter(|c| c.1 == 1).count(), 9, "{seen:?}");
+    // A row that names no order has nothing to open it by.
+    assert!(!page.contains("value=&amp;and_column") && !agreed.contains("value=&amp;and_column"));
 
     // A decision is about the pair, and stays with checks that match by it.
     let tick = tick_of(&page, "P1 · BOLT");
@@ -1962,6 +1992,94 @@ async fn a_missing_part_does_not_hide_behind_an_extra_one_on_the_same_order() {
     };
     assert!(picked("first_item", "po") && picked("second_item", "po_no"));
     assert!(picked("first_also", "part") && picked("second_also", "sku"));
+}
+
+#[tokio::test]
+async fn a_second_condition_holds_everywhere_the_first_one_does() {
+    let site = site(false, 100);
+    let ada = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let (cookie, csrf) = (&ada.0, &ada.1);
+    let text =
+        "city,part,carrier,qty\nOslo,bolt,Sea,1\nOslo, BOLT,Road,2\nOslo,nut,Sea,4\nLima,bolt,Sea,8\nLima,,Sea,16\n";
+    upload(&site, cookie, csrf, "moves.csv", text.as_bytes(), "moves").await;
+    let load = |uri: String| {
+        let site = &site;
+        async move { get(site, &uri, Some(cookie)).await }
+    };
+    let rows = |csv: String| csv.lines().skip(1).count();
+    let one = "column=city&op=eq&value=Oslo";
+    let two = format!("{one}&and_column=part&and_op=same&and_value=Bolt");
+    for (query, count) in [
+        (one.to_string(), 3),
+        (two.clone(), 2),
+        ("and_column=part&and_op=empty".into(), 1),
+        // Nothing typed is no condition.
+        (format!("{one}&and_column=part&and_op=eq&and_value="), 3),
+        (format!("{one}&and_column=qty&and_op=ge&and_value=4"), 1),
+        (format!("{one}&and_column=part&and_op=same&and_value=x%27+or+1+eq+1"), 0),
+    ] {
+        assert_eq!(
+            rows(load(format!("/datasets/moves/export.csv?{query}")).await.body),
+            count,
+            "{query}"
+        );
+    }
+    // A condition that cannot be used is never left out in silence.
+    let gone = load(format!(
+        "/datasets/moves/export.csv?{one}&and_column=old&and_op=eq&and_value=1"
+    ))
+    .await;
+    assert_eq!(gone.status, StatusCode::BAD_REQUEST);
+    for page in ["", "/chart", "/pivot"] {
+        let page = load(format!(
+            "/datasets/moves{page}?{one}&and_column=old&and_op=eq&and_value=1"
+        ))
+        .await;
+        assert!(page.body.contains("uses a column this dataset does not have"));
+    }
+
+    // Every tab, sort and download keeps it.
+    let page = load(format!("/datasets/moves?{two}")).await.body;
+    let kept = two.replace('&', "&amp;");
+    for place in ["/chart?", "/pivot?", "/export.csv?", "/export.xlsx?"] {
+        assert!(
+            page.contains(&format!("/datasets/moves{place}{kept}")),
+            "{place}: {page}"
+        );
+    }
+    assert!(page.contains(&format!("sort=qty&amp;dir=asc&amp;{kept}")));
+    let chart = load(format!("/datasets/moves/chart?{two}&agg=sum&measure=qty&group=carrier"))
+        .await
+        .body;
+    assert!(
+        chart.contains("<td>Road</td><td class=\"num\">2</td>")
+            && chart.contains("<td>Sea</td><td class=\"num\">1</td>")
+    );
+    assert!(chart.contains("<strong>city and part</strong> match "));
+    // A question cannot keep it, so it is not offered as one.
+    let asked = "/datasets/moves/questions";
+    assert!(!chart.contains(asked));
+    assert!(load(format!("/datasets/moves/chart?{one}")).await.body.contains(asked));
+
+    // A row of a pivot opens the rows its figures count.
+    let pivot = load(format!(
+        "/datasets/moves/pivot?{one}&agg=sum&measure=qty&rows=carrier&columns=part"
+    ))
+    .await
+    .body;
+    let link = pivot
+        .split("<th scope=\"row\"><a href=\"/datasets/moves?")
+        .nth(1)
+        .unwrap();
+    let link = link.split('"').next().unwrap().replace("&amp;", "&");
+    assert!(link.contains("value=Sea") && link.contains("and_value=Oslo"), "{link}");
+    assert_eq!(rows(load(format!("/datasets/moves/export.csv?{link}")).await.body), 2);
+    let pivot = load(format!(
+        "/datasets/moves/pivot?{two}&agg=sum&measure=qty&rows=carrier&columns=city"
+    ))
+    .await
+    .body;
+    assert!(pivot.contains("Road") && !pivot.contains("<th scope=\"row\"><a"));
 }
 
 #[tokio::test]

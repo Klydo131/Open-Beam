@@ -387,8 +387,10 @@ struct Item {
     rows: [f64; 2],
     amounts: [Option<f64>; 2],
     difference: f64,
-    /// The value exactly as each list holds it, when it holds only one.
+    /// How each list writes it, or one of the ways when it uses several, and
+    /// the same for the second column.
     raw: [Option<String>; 2],
+    also: [Option<String>; 2],
     /// What it is matched by; none for rows without an item.
     key: Option<String>,
     /// A decision about it was made on these same figures.
@@ -418,6 +420,7 @@ fn item(row: Vec<Value>) -> Option<Item> {
         amounts: [number(4), number(5)],
         difference: number(6)?,
         raw: [text(7), text(8)],
+        also: [text(13), text(14)],
         key: text(9),
         stands: row[10].is_string(),
         due: text(11),
@@ -767,12 +770,30 @@ pub fn signed_number(value: f64) -> String {
     }
 }
 
-fn rows_of(set: &EntitySet, column: &str, value: &str) -> String {
+/// The rows of an item in one list, when they can be asked for exactly.
+fn rows_of(set: &EntitySet, item: &Item, side: usize, columns: [&str; 2]) -> Option<String> {
     let mut link = form_urlencoded::Serializer::new(String::new());
-    link.append_pair("column", column)
-        .append_pair("op", "eq")
-        .append_pair("value", value);
-    format!("/datasets/{}?{}", set.name, link.finish())
+    let mut only = |keys: [&str; 3], column: &str, value: Option<&str>| {
+        // A time is written another way in an address than in a list.
+        set.property(column).filter(|p| p.edm != EdmType::DateTimeOffset)?;
+        let op = if value.is_some() { "same" } else { "empty" };
+        let value = value.unwrap_or("");
+        // Nothing typed is no condition at all, and would show every row.
+        (op == "empty" || !value.trim().is_empty()).then(|| {
+            link.append_pair(keys[0], column)
+                .append_pair(keys[1], op)
+                .append_pair(keys[2], value);
+        })
+    };
+    only(["column", "op", "value"], columns[0], Some(item.raw[side].as_deref()?))?;
+    if !columns[1].is_empty() {
+        only(
+            ["and_column", "and_op", "and_value"],
+            columns[1],
+            item.also[side].as_deref(),
+        )?;
+    }
+    Some(format!("/datasets/{}?{}", set.name, link.finish()))
 }
 
 fn result(check: &Chosen, found: &Found) -> Markup {
@@ -1020,8 +1041,9 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                         }
                     }
                     td data-label="Result" { (check.words(item.outcome)) }
-                    @for (i, (set, column)) in [(&check.first, &check.items.0), (&check.second, &check.items.1)].into_iter().enumerate() {
-                        td.num data-label=(if amounts { set.name.clone() } else { format!("Rows in {}", set.name) }) { (cell(item, i, amounts, set, column)) }
+                    @let (also_a, also_b) = check.also.as_ref().map_or(("", ""), |(a, b)| (a, b));
+                    @for (i, (set, columns)) in [(&check.first, [check.items.0.as_str(), also_a]), (&check.second, [check.items.1.as_str(), also_b])].into_iter().enumerate() {
+                        td.num data-label=(if amounts { set.name.clone() } else { format!("Rows in {}", set.name) }) { (cell(item, i, amounts, set, columns)) }
                     }
                     @if amounts { td.num data-label="Difference" { strong { (signed_number(item.difference)) } } }
                     @if check.limit.is_some() { td data-label="Dispute by" { @match &item.due {
@@ -1046,7 +1068,6 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                 }
             }
             @if shown == Which::Disputed && amounts && disputed > 0.0 { p.hint { "The disputed differences come to " strong { (signed_number(disputed_sum)) } "." } }
-            @if let (Some(_), false) = (&check.also, found.items.is_empty()) { p.hint { "An amount opens every row with the same " (check.items.0) "." } }
             @if found.items.is_empty() {
                 p.hint { "None." }
             } @else {
@@ -1188,7 +1209,7 @@ fn key_of(token: &str) -> &str {
 
 /// One list's side of an item: the amount, or how many rows, leading to
 /// those rows.
-fn cell(item: &Item, side: usize, amounts: bool, set: &EntitySet, column: &str) -> Markup {
+fn cell(item: &Item, side: usize, amounts: bool, set: &EntitySet, columns: [&str; 2]) -> Markup {
     let rows = item.rows[side];
     let text = match item.amounts[side] {
         _ if rows == 0.0 => return html! { span.muted { "–" } },
@@ -1197,8 +1218,8 @@ fn cell(item: &Item, side: usize, amounts: bool, set: &EntitySet, column: &str) 
         None => format_number(rows),
     };
     html! {
-        @match &item.raw[side] {
-            Some(raw) => a href=(rows_of(set, column, raw)) { (text) },
+        @match rows_of(set, item, side, columns) {
+            Some(rows) => a href=(rows) { (text) },
             None => (text),
         }
         @if amounts && rows > 1.0 { br; span.muted { "in " (format_number(rows)) " rows" } }

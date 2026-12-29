@@ -282,6 +282,12 @@ pub async fn chart(
         }
     }
 
+    match calc.narrowed(set, filter_text.clone()) {
+        Ok(narrowed) => filter_text = narrowed,
+        Err(message) => problem = Some(message),
+    }
+    let filter_column = filter_column.filter(|_| !carried.is_empty());
+    carried.extend(calc.and_pairs());
     carried.extend(calc.calc_pairs());
     let ordered = !matches!(group.edm, EdmType::String | EdmType::Boolean);
     let limit = if ordered { MAX_POINTS } else { MAX_BARS };
@@ -438,9 +444,7 @@ pub async fn chart(
             }
             button type="submit" { "Draw" }
         }
-        @if let (Some(column), true) = (filter_column, filter_text.is_some()) {
-            p.hint { "Only rows where " strong { (column.name) } " matches the filter set on the Table view are included." }
-        }
+        @if filter_text.is_some() { (table::only_some(filter_column, &calc)) }
         @if query.show.as_deref().is_some_and(|s| s != "value") && show == Show::Value {
             p.hint { "Shares and running totals are shown for counts and sums, which add up to a total; running totals also need groups in order, such as dates." }
         }
@@ -475,8 +479,9 @@ pub async fn chart(
             // A verified question keeps the values; it is saved from that view.
             // Saved questions keep the dataset's own columns: one drawn from
             // a calculated column could not be worked out again, so it is
-            // not offered until questions can keep formulas.
-            @if curator && problem.is_none() && show == Show::Value && calc.calc.is_empty() {
+            // not offered until questions can keep formulas. Nor can they keep
+            // a second condition, and without it the answer would be another.
+            @if curator && problem.is_none() && show == Show::Value && calc.calc.is_empty() && calc.and.is_none() {
                 (crate::curate::save_question_form(set, &signed.session.csrf, &current, &title))
             }
         }

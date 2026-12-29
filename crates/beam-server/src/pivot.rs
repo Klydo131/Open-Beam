@@ -175,6 +175,11 @@ pub async fn pivot(
             Err(message) => problem = Some(message),
         }
     }
+    let filter_column = filter_column.filter(|_| filter_text.is_some());
+    match calc.narrowed(set, filter_text.clone()) {
+        Ok(narrowed) => filter_text = narrowed,
+        Err(message) => problem = Some(message),
+    }
 
     // Totals for each group, in order and only as many as are shown, then
     // the cells for exactly those groups. Each query is small whatever the
@@ -328,27 +333,32 @@ pub async fn pivot(
         Some(p) => p.name.clone(),
         None => String::new(),
     };
-    // A row label opens the rows behind it, when the label is the value.
-    let rows_link = |label: &Label| -> Option<String> {
-        let r = rows_by?;
-        let label = label.as_deref()?;
-        (r.edm == EdmType::String).then(|| {
-            let mut q = form_urlencoded::Serializer::new(String::new());
-            q.append_pair("column", &r.name)
-                .append_pair("op", "eq")
-                .append_pair("value", label);
-            format!("/datasets/{}?{}", set.name, q.finish())
-        })
-    };
-    let mut carried: Vec<(&str, &str)> = match (filter_column, filter_text.is_some()) {
-        (Some(p), true) => vec![
+    let mut carried: Vec<(&str, &str)> = match filter_column {
+        Some(p) => vec![
             ("column", p.name.as_str()),
             ("op", op.as_str()),
             ("value", filter_value.as_str()),
         ],
-        _ => Vec::new(),
+        None => Vec::new(),
     };
+    carried.extend(calc.and_pairs());
     carried.extend(calc.calc_pairs());
+    // A row label opens the rows behind it, when the label is the value: the
+    // same ones the figures count. A view holds two conditions, so with two
+    // already there is no room for the label.
+    let rows_link = |label: &Label| -> Option<String> {
+        let r = rows_by?;
+        let label = label.as_deref()?;
+        if r.edm != EdmType::String || (filter_column.is_some() && calc.and.is_some()) {
+            return None;
+        }
+        let mut rows = calc.clone();
+        if let Some(p) = filter_column {
+            rows.and = Some((p.name.clone(), op.clone(), filter_value.clone()));
+        }
+        (rows.column, rows.op, rows.value) = (Some(r.name.clone()), Some("eq".into()), Some(label.into()));
+        Some(format!("/datasets/{}?{}", set.name, table::view_query(&rows, 1, None)))
+    };
 
     let title = format!("{} by {} and {}", what, named(rows_by), named(columns_by));
     if query.download.as_deref() == Some("xlsx") {
@@ -433,6 +443,7 @@ pub async fn pivot(
             }
             button type="submit" { "Show" }
         }
+        @if filter_text.is_some() { (table::only_some(filter_column, &calc)) }
         @if query.show.as_deref().is_some_and(|s| s != "value") && show == Show::Value {
             p.hint { "Shares are shown for counts and sums, which add up to a total." }
         }

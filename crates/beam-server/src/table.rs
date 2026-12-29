@@ -31,6 +31,7 @@ const OPERATORS: &[(&str, &str, bool)] = &[
     ("le", "is at most", true),
     ("startswith", "starts with", false),
     ("endswith", "ends with", false),
+    ("same", "equals, ignoring capitals", false),
     ("empty", "is empty", false),
     ("notempty", "is not empty", false),
 ];
@@ -50,6 +51,8 @@ pub struct TableQuery {
     pub column: Option<String>,
     pub op: Option<String>,
     pub value: Option<String>,
+    /// A second condition rows must also meet: column, comparison, value.
+    pub and: Option<(String, String, String)>,
     pub cols: Vec<String>,
     /// Calculated columns: `(name, formula)`, in order.
     pub calc: Vec<(String, String)>,
@@ -73,6 +76,13 @@ impl TableQuery {
                 _ => {}
             }
         }
+        let last = |key: &str| pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        if let (Some(column), Some(op)) = (last("and_column"), last("and_op")) {
+            let value = last("and_value").unwrap_or_default();
+            if !value.trim().is_empty() || !needs_value(&op) {
+                query.and = Some((column, op, value));
+            }
+        }
         // Each `calc_name` pairs with the `calc` after it.
         let names = pairs
             .iter()
@@ -93,6 +103,29 @@ impl TableQuery {
             return Err(format!("A view may add at most {MAX_CALCULATED} calculated columns."));
         }
         set.with_calculated(&self.calc)
+    }
+
+    /// `filter` with the second condition added, or why it cannot be.
+    pub fn narrowed(&self, set: &EntitySet, filter: Option<String>) -> Result<Option<String>, &'static str> {
+        let Some((column, op, value)) = &self.and else {
+            return Ok(filter);
+        };
+        let also = filter_expression(set.property(column).ok_or(MISSING_COLUMN)?, op, value)?;
+        Ok(Some(filter.map_or(also.clone(), |first| format!("{first} and {also}"))))
+    }
+
+    /// The second condition as address pairs, to carry into links.
+    pub fn and_pairs(&self) -> Vec<(&str, &str)> {
+        self.and
+            .iter()
+            .flat_map(|(column, op, value)| {
+                [
+                    ("and_column", column.as_str()),
+                    ("and_op", op.as_str()),
+                    ("and_value", value.as_str()),
+                ]
+            })
+            .collect()
     }
 
     /// The calculated columns as address pairs, to carry into links.
@@ -141,6 +174,17 @@ impl View<'_> {
     }
 }
 
+/// Says on a chart or a pivot that it leaves rows out.
+pub fn only_some(filter_column: Option<&Property>, query: &TableQuery) -> Markup {
+    let and = query.and.as_ref().map(|(column, _, _)| column.as_str());
+    let columns: Vec<&str> = filter_column.map(|p| p.name.as_str()).into_iter().chain(and).collect();
+    html! {
+        @if !columns.is_empty() {
+            p.hint { "Only rows where " strong { (columns.join(" and ")) } @if columns.len() > 1 { " match" } @else { " matches" } " the filter set on the Table view are included." }
+        }
+    }
+}
+
 const MISSING_COLUMN: &str = "This view uses a column this dataset does not have. Choose the columns again.";
 
 pub fn view<'a>(set: &'a EntitySet, query: &'a TableQuery) -> View<'a> {
@@ -162,6 +206,10 @@ pub fn view<'a>(set: &'a EntitySet, query: &'a TableQuery) -> View<'a> {
                 Err(message) => problem = Some(message),
             }
         }
+    }
+    match query.narrowed(set, filter.clone()) {
+        Ok(narrowed) => filter = narrowed,
+        Err(message) => problem = Some(message),
     }
     let chosen: Vec<&Property> = set.properties.iter().filter(|p| query.cols.contains(&p.name)).collect();
     View {
@@ -189,6 +237,11 @@ pub fn filter_expression(property: &Property, op: &str, value: &str) -> Result<S
     match op {
         "empty" => return Ok(format!("{name} eq null")),
         "notempty" => return Ok(format!("{name} ne null")),
+        // As a check of two lists reads them.
+        "same" if property.edm == EdmType::String => {
+            let value = value.replace('\'', "''");
+            return Ok(format!("toupper(trim({name})) eq toupper('{value}')"));
+        }
         "contains" | "startswith" | "endswith" => {
             if property.edm != EdmType::String {
                 return Err("That comparison works on text columns. Choose another one.");
@@ -225,6 +278,7 @@ pub fn filter_expression(property: &Property, op: &str, value: &str) -> Result<S
             value.to_string()
         }
     };
+    let op = if op == "same" { "eq" } else { op };
     Ok(format!("{name} {op} {literal}"))
 }
 
@@ -243,6 +297,9 @@ pub fn view_query(query: &TableQuery, page: u64, sort: Option<(&str, &str)>) -> 
                 .append_pair("op", op)
                 .append_pair("value", value);
         }
+    }
+    for (key, value) in query.and_pairs() {
+        link.append_pair(key, value);
     }
     for column in &query.cols {
         link.append_pair("cols", column);
@@ -280,6 +337,7 @@ fn calculated_columns(set: &EntitySet, query: &TableQuery, view: &View, problem:
         // So nothing is left sorting or filtering by a column that is gone.
         kept.sort = kept.sort.filter(|c| c != gone);
         kept.column = kept.column.filter(|c| c != gone);
+        kept.and = kept.and.filter(|(c, _, _)| c != gone);
         table_link(set, &kept, 1, None)
     };
     let direction = if view.descending { "desc" } else { "asc" };
@@ -306,6 +364,7 @@ fn calculated_columns(set: &EntitySet, query: &TableQuery, view: &View, problem:
                         input type="hidden" name="op" value=(view.op);
                         input type="hidden" name="value" value=(view.value);
                     }
+                    @for (key, value) in query.and_pairs() { input type="hidden" name=(key) value=(value); }
                     @for column in &query.cols { input type="hidden" name="cols" value=(column); }
                     @for (key, value) in query.calc_pairs() { input type="hidden" name=(key) value=(value); }
                     label for="calc_name" { "New column" }
@@ -549,6 +608,7 @@ pub async fn dataset(
         ],
         _ => Vec::new(),
     };
+    carried.extend(query.and_pairs());
     if calc_problem.is_none() {
         carried.extend(query.calc_pairs());
     }
@@ -624,6 +684,21 @@ pub async fn dataset(
                 }
             }
             input name="value" value=(view.value) aria-label="Value" placeholder="value";
+            @if advanced || query.and.is_some() {
+                @let (column, op, value) = query.and.clone().unwrap_or_default();
+                label for="and_column" { "and" }
+                select #and_column name="and_column" {
+                    @for property in set.properties.iter().filter(|p| p.name != beam_engine::ROW_KEY) {
+                        option value=(property.name) selected[column == property.name] { (property.name) }
+                    }
+                }
+                select name="and_op" aria-label="Second comparison" {
+                    @for (code, label, basic) in OPERATORS {
+                        @if *basic || advanced || op == *code { option value=(code) selected[op == *code] { (label) } }
+                    }
+                }
+                input name="and_value" value=(value) aria-label="Second value" placeholder="value";
+            }
             button type="submit" { "Apply" }
             @if filtered { a.quiet.button href=(&unfiltered) { "Clear" } }
         }
