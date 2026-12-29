@@ -163,6 +163,19 @@ async fn call(site: &Site, method: &str, uri: &str, call: Call<'_>) -> Reply {
     }
 }
 
+/// The home page once every saved check is worked out. It answers sooner on a
+/// slow machine and has the figures the next time.
+async fn home_when_ready(site: &Site, cookie: &str) -> String {
+    for _ in 0..600 {
+        let page = get(site, "/", Some(cookie)).await.body;
+        if !page.contains("eing worked out") {
+            return page;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the checks were never worked out");
+}
+
 async fn get(site: &Site, uri: &str, cookie: Option<&str>) -> Reply {
     call(
         site,
@@ -1253,7 +1266,7 @@ async fn the_home_page_puts_undecided_differences_first_and_levels_when_they_are
     let bob = two_lists(&site).await;
     let home = |cookie: String| {
         let site = &site;
-        async move { get(site, "/", Some(&cookie)).await.body }
+        async move { home_when_ready(site, &cookie).await }
     };
     let empty = home(bob.0.clone()).await;
     assert!(empty.contains("See what doesn’t add up") && empty.contains("Practise with made-up data"));
@@ -1627,7 +1640,7 @@ async fn disputes_are_followed_until_the_other_side_corrects_them() {
     let save = [("name", "Weekly"), ("settings", CHECK)];
     submit(&site, &bob.0, &bob.1, "/check/save", &save).await;
     let page = load(address.clone()).await;
-    assert!(!page.contains("id=\"disputes\"") && !load("/".into()).await.contains("Disputed"));
+    assert!(!page.contains("id=\"disputes\"") && !home_when_ready(&site, &bob.0).await.contains("Disputed"));
 
     // Three disputes: 12.5 too much, a charge of 40 nobody agreed, 0.04.
     let ticks: Vec<String> = ticks_of(&page);
@@ -1638,7 +1651,7 @@ async fn disputes_are_followed_until_the_other_side_corrects_them() {
     let page = load(address.clone()).await;
     assert!(page.contains("Waiting for a correction") && page.contains("<strong>52.54</strong>"));
     assert!(page.contains("The first since 20") && !page.contains("Corrected since"));
-    let home = load("/".into()).await;
+    let home = home_when_ready(&site, &bob.0).await;
     assert!(home.contains("3 items waiting for a correction, 52.54 in differences, the first since 20"));
 
     // What goes to the other side holds no more than they need.
@@ -1681,7 +1694,7 @@ async fn disputes_are_followed_until_the_other_side_corrects_them() {
     assert!(came.contains("To look into again"));
     assert!(came.contains("In neither list any more") && came.contains("<strong>40</strong>"));
     assert!(!came.contains("Waiting for a correction") && !came.contains("send=yes"));
-    assert!(load("/".into())
+    assert!(home_when_ready(&site, &bob.0)
         .await
         .contains("<strong>7.54</strong><span>corrected since</span>"));
 
@@ -1692,7 +1705,7 @@ async fn disputes_are_followed_until_the_other_side_corrects_them() {
     assert!(page.contains("<strong>5</strong>") && page.contains("<strong>7.54</strong>"));
     // Giving in ends the waiting.
     decide(&site, &bob, &[&a4], "accept", "Fine then").await;
-    let home = load("/".into()).await;
+    let home = home_when_ready(&site, &bob.0).await;
     assert!(
         home.contains("Nothing is waiting for a correction") && home.contains("1 of"),
         "{home}"
@@ -1718,7 +1731,7 @@ async fn checks_that_count_different_things_are_not_added_up() {
         )
         .await;
     }
-    let home = get(&site, "/", Some(&bob.0)).await.body;
+    let home = home_when_ready(&site, &bob.0).await;
     assert!(
         home.contains("Differences in 2 checks are still to be decided."),
         "{home}"
@@ -1818,7 +1831,7 @@ async fn a_time_limit_for_disputing_is_counted_from_the_date_of_each_bill() {
         &[("name", "Small"), ("settings", &small)],
     )
     .await;
-    let home = load("/".into()).await;
+    let home = home_when_ready(&site, &bob.0).await;
     let at = |what: &str| home.find(what).unwrap_or_else(|| panic!("{what} in {home}"));
     assert!(at("<strong>Small</strong>") < at("<strong>Large</strong>") && home.contains("Time limits come first."));
     assert!(home.contains(&format!("1 item can only be disputed until {}.", day(2))));
@@ -1834,7 +1847,7 @@ async fn a_time_limit_for_disputing_is_counted_from_the_date_of_each_bill() {
     let tick = tick_of(&page, "A");
     let fields: Vec<_> = fields.into_iter().chain([("item", tick.as_str())]).collect();
     submit(&site, &bob.0, &bob.1, "/check/decide", &fields).await;
-    let home = load("/".into()).await;
+    let home = home_when_ready(&site, &bob.0).await;
     assert!(!home.contains("can only be disputed") && home.contains(&format!("The next limit ends on {}", day(2))));
     let page = load(format!("/check?{small}")).await;
     assert!(page.contains(&format!("The other side has to have it by <strong>{}</strong>", day(2))));
