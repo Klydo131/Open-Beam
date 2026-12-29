@@ -39,6 +39,8 @@ Milestones are ordered. Each one should leave the project usable on its own.
 - [x] A practice job on made-up lists: real pages, mistakes explained, help that fades
 - [x] Record what was decided about each difference, by whom and why, and show it
       again when the item comes back
+- [x] Follow disputes: what is waiting and since when, what was corrected, and a
+      file for the other side
 - [x] Share and stop sharing dataset by dataset; delete your own datasets
 - [x] Download the current view as Excel or CSV; Google Sheets import guidance
 - [x] Basic and Advanced modes in Settings; profile name and team

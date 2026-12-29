@@ -78,8 +78,28 @@ year can read why a charge was accepted, not only that it was.
 - Deleting either dataset deletes the decisions with it. Updating one with a new
   file keeps them.
 
-To send the disputes to the other party, open **Disputed** and download it. The
-file holds your reasons and names, so read it first.
+## Follow up what you dispute
+
+A dispute is only worth something once the other side hears of it. Once you
+dispute an item, **What came of the disputes** appears under the items:
+
+- **Waiting for a correction**: what they come to, and since when the first has
+  waited.
+- **Corrected since**: how much smaller the differences are than when you first
+  disputed them, and how many items now agree.
+- **To look into again**: the figures changed without agreeing, or someone asked
+  about them.
+- **In neither list any more**: perhaps the charge was dropped, perhaps it is
+  just another week's file. The lists cannot say, so it is not counted as
+  corrected.
+
+**Download for the other side** makes a file to send: only the disputed items,
+both amounts, the difference and your reasons. It leaves out who decided, and
+everything you accepted or asked. The reasons are in your own words, so read
+them once more before you send it.
+
+Many contracts, and some laws, limit how long you can dispute a bill. Look up
+yours. Your home page keeps each saved check's disputes in view until then.
 
 ## Next week
 
@@ -96,7 +116,8 @@ see your saved checks, and they never show a dataset you may not see.
   items. You are told when that is the only difference.
 - An item on several rows, such as an order delivered in three parts, is added
   up first. For prices per unit, choose the total of each row instead.
-- Rows with no item cannot be matched. They count as only in their own list.
+- Rows with no item cannot be matched. They count as only in their own list, and
+  stay to look into until you correct the list.
 
 ## The same by hand
 

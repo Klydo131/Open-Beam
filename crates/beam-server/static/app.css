@@ -545,3 +545,10 @@ form.panel input + fieldset { margin-top: 1.1rem; }
 @media (max-width: 40rem) { .bridge .step { width: 4.5rem; } }
 .panel .filter { padding: 0; border: 0; box-shadow: none; background: none; }
 ::file-selector-button { font: inherit; font-weight: 500; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 0.3rem 0.7rem; margin-right: 0.7rem; cursor: pointer; }
+.outcomes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 1rem 2rem; margin: 0.75rem 0 1rem; }
+.outcomes dt { color: var(--muted); }
+.outcomes dd { margin: 0; display: grid; }
+.outcomes strong { color: var(--text); font-size: 1.45rem; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.outcomes .good strong { color: var(--ok); }
+.outcomes span { color: var(--muted); font-size: 0.9rem; }
+.saved-views + .panel, .after { margin-top: 1rem; }

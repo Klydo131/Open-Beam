@@ -1300,7 +1300,7 @@ async fn the_home_page_puts_undecided_differences_first_and_levels_when_they_are
     decide(&site, &bob, &left, "accept", "Fine").await;
     // The row that names no item can only be put right in the list itself.
     let page = home(bob.0.clone()).await;
-    assert!(page.contains("1 item to look into") && page.contains("5 of 6 decided"));
+    assert!(page.contains("Rows that name no item, to correct in the list") && page.contains("5 of 6 decided"));
     assert!(!page.contains("beam settled"));
     let whole = std::str::from_utf8(AGREED).unwrap().replace("\n,3", "");
     upload(&site, &bob.0, &bob.1, "whole.csv", whole.as_bytes(), "whole").await;
@@ -1613,6 +1613,116 @@ async fn decisions_are_seen_by_everyone_who_may_see_both_lists_and_nobody_else()
     upload(&site, &cat.0, &cat.1, "billed.csv", BILLED, "billed").await;
     let fresh = get(&site, &format!("/check?{CHECK}"), Some(&cat.0)).await.body;
     assert!(fresh.contains("To look into (6)") && !fresh.contains("Secret terms"));
+}
+
+#[tokio::test]
+async fn disputes_are_followed_until_the_other_side_corrects_them() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let address = format!("/check?{CHECK}");
+    let load = |uri: String| {
+        let (site, cookie) = (&site, &bob.0);
+        async move { get(site, &uri, Some(cookie)).await.body }
+    };
+    let save = [("name", "Weekly"), ("settings", CHECK)];
+    submit(&site, &bob.0, &bob.1, "/check/save", &save).await;
+    let page = load(address.clone()).await;
+    assert!(!page.contains("id=\"disputes\"") && !load("/".into()).await.contains("Disputed"));
+
+    // Three disputes: 12.5 too much, a charge of 40 nobody agreed, 0.04.
+    let ticks: Vec<String> = ticks_of(&page);
+    let find = |what: &str| ticks.iter().find(|t| t.ends_with(what)).unwrap().as_str();
+    let (a4, extra, small) = (find(" A-4"), find("<B>X</B>"), find(" 1001"));
+    decide(&site, &bob, &[a4, extra, small], "dispute", "=Not in the contract").await;
+    decide(&site, &bob, &[find(" 12")], "accept", "Our secret").await;
+    let page = load(address.clone()).await;
+    assert!(page.contains("Waiting for a correction") && page.contains("<strong>52.54</strong>"));
+    assert!(page.contains("The first since 20") && !page.contains("Corrected since"));
+    let home = load("/".into()).await;
+    assert!(home.contains("3 items waiting for a correction, 52.54 in differences, the first since 20"));
+
+    // What goes to the other side holds no more than they need.
+    let sent = load(format!("/check/csv?{CHECK}&send=yes&show=accepted")).await;
+    let lines: Vec<&str> = sent.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(
+        lines[0].replace('"', ""),
+        "Item,Result,agreed amount,billed amount,Difference,Reason"
+    );
+    assert_eq!(lines.len(), 4, "{sent}");
+    assert!(sent.contains("Not in the contract") && !sent.contains("secret") && !sent.contains("bob"));
+    assert!(
+        !sent.contains(",=Not") && !sent.contains(",\"=Not"),
+        "no formula: {sent}"
+    );
+    decide(&site, &bob, &[a4], "ask", "Is Ana sure?").await;
+    let sent = load(format!("/check/csv?{CHECK}&send=yes")).await;
+    assert!(
+        !sent.contains("Ana") && !sent.contains("A-4"),
+        "asked about, it is not ready to send"
+    );
+
+    // The next bill corrects one, halves another, and drops the third.
+    let newer = "order,charged\nA-1,100\nA-2,50.1\nA-3,25\nA-4,75\n12,9\n1001,8\n";
+    let (at, seen) = propose(&site, &bob.0, &bob.1, "billed", newer.as_bytes()).await;
+    submit(&site, &bob.0, &bob.1, &at, &[("seen", &seen)]).await;
+    let page = load(address.clone()).await;
+    let came = page
+        .split("id=\"disputes\"")
+        .nth(1)
+        .unwrap()
+        .split("</section>")
+        .next()
+        .unwrap();
+    // 12.5 to 5, and 0.04 to nothing.
+    assert!(
+        came.contains("<strong>7.54</strong>") && came.contains("1 item now agrees."),
+        "{came}"
+    );
+    assert!(came.contains("To look into again"));
+    assert!(came.contains("In neither list any more") && came.contains("<strong>40</strong>"));
+    assert!(!came.contains("Waiting for a correction") && !came.contains("send=yes"));
+    assert!(load("/".into())
+        .await
+        .contains("<strong>7.54</strong><span>corrected since</span>"));
+
+    // Disputed again, it counts from the first time, not from the half.
+    let a4 = tick_of(&page, "A-4");
+    decide(&site, &bob, &[&a4], "dispute", "Still 5 over").await;
+    let page = load(address).await;
+    assert!(page.contains("<strong>5</strong>") && page.contains("<strong>7.54</strong>"));
+    // Giving in ends the waiting.
+    decide(&site, &bob, &[&a4], "accept", "Fine then").await;
+    let home = load("/".into()).await;
+    assert!(
+        home.contains("Nothing is waiting for a correction") && home.contains("1 of"),
+        "{home}"
+    );
+}
+
+#[tokio::test]
+async fn checks_that_count_different_things_are_not_added_up() {
+    let site = site(false, 100);
+    let bob = two_lists(&site).await;
+    let swapped = CHECK.replace("first=agreed&second=billed", "first=billed&second=agreed");
+    let swapped = swapped.replace(
+        "first_amount=price&second_amount=charged",
+        "first_amount=charged&second_amount=price",
+    );
+    for (name, settings) in [("One", CHECK), ("Two", swapped.as_str())] {
+        submit(
+            &site,
+            &bob.0,
+            &bob.1,
+            "/check/save",
+            &[("name", name), ("settings", settings)],
+        )
+        .await;
+    }
+    let home = get(&site, "/", Some(&bob.0)).await.body;
+    assert!(
+        home.contains("Differences in 2 checks are still to be decided."),
+        "{home}"
+    );
 }
 
 #[tokio::test]

@@ -103,7 +103,11 @@ fn matters(state: &AppState, checks: &[Saved], entries: &[Entry], drafts: &[Draf
                 tone: "money",
                 icon: "check",
                 title: name.clone(),
-                says: format!("{} to look into, {}", things(tally.open), check.lists),
+                says: if tally.only_nameless() {
+                    format!("Rows that name no item, to correct in the list: {}", check.lists)
+                } else {
+                    format!("{} to look into, {}", things(tally.open), check.lists)
+                },
                 tally: Some(tally.clone()),
                 href: format!("{href}#result"),
                 act: "Look into it",
@@ -159,7 +163,8 @@ fn matters(state: &AppState, checks: &[Saved], entries: &[Entry], drafts: &[Draf
 pub async fn desk(state: &Arc<AppState>, signed: &Signed, entries: &[Entry], drafts: &[Draft]) -> Markup {
     let checks = crate::check::saved_checks(state, &signed.session.account).await;
     let matters = matters(state, &checks, entries, drafts);
-    let worth: f64 = matters.iter().map(|m| m.worth).sum();
+    // Two checks may count in different things, so they are never added up.
+    let worth: Vec<f64> = matters.iter().map(|m| m.worth).filter(|w| *w > 0.0).collect();
     // The heaviest check sets how the beam leans.
     let lean = match matters.first() {
         _ if checks.is_empty() => Some(0.7),
@@ -184,7 +189,7 @@ pub async fn desk(state: &Arc<AppState>, signed: &Signed, entries: &[Entry], dra
                         }
                     }
                     p.lede {
-                        @if worth > 0.0 { "Differences of " strong { (format_number(worth)) } " are still to be decided. The largest come first." @if working { " Some checks are still being worked out." } }
+                        @if let [first, more @ ..] = &worth[..] { "Differences " @if more.is_empty() { "of " strong { (format_number(*first)) } } @else { "in " (worth.len()) " checks" } " are still to be decided. The largest come first." @if working { " Some checks are still being worked out." } }
                         @else if working { "Your checks are still being worked out. Open this page again in a moment." }
                         @else if checks.is_empty() { "Put two lists side by side, such as an invoice and the agreed prices. Open Beam finds what is missing, what differs and what it is worth." }
                         @else if matters.is_empty() { "Every difference in your checks has been decided, and no watch has found anything." }
@@ -210,12 +215,42 @@ pub async fn desk(state: &Arc<AppState>, signed: &Signed, entries: &[Entry], dra
                     a.button.quiet href=(matter.href) aria-label={ (matter.act) ": " (matter.title) } { (matter.act) }
                 } } }
             }
+            (with_the_other_side(&checks))
             @let settled: Vec<_> = settled.collect();
             @if !settled.is_empty() {
                 p.settled-checks { (icon("done")) "Level: "
                     @for (n, check) in settled.iter().enumerate() { @if n > 0 { ", " } a href={ "/check?" (check.view.settings) "#result" } { (check.view.name) } }
                 }
             }
+        }
+    }
+}
+
+/// Disputes nobody here can settle, so that none is forgotten.
+fn with_the_other_side(checks: &[Saved]) -> Markup {
+    let disputed: Vec<_> = checks
+        .iter()
+        .filter_map(|c| Some((c, c.tally.as_ref().ok()?.as_ref()?.disputes.as_ref()?)))
+        .filter(|(_, d)| d.waiting > 0.0 || d.agree > 0.0 || d.corrected > 0.0)
+        .collect();
+    html! {
+        @if !disputed.is_empty() {
+            h2.section { "Disputed" }
+            ul.matters { @for (check, d) in &disputed { li {
+                span.matter-icon { (icon("sent")) }
+                div.matter-what {
+                    strong { (check.view.name) }
+                    span {
+                        @if d.waiting > 0.0 {
+                            (things(d.waiting)) " waiting for a correction"
+                            @if d.waiting_size > 0.0 { ", " (format_number(d.waiting_size)) " in differences" }
+                            @if let Some(since) = &d.since { ", the first since " (since) }
+                        } @else { "Nothing is waiting for a correction" }
+                    }
+                }
+                @if d.corrected > 0.0 { div.matter-worth { strong { (format_number(d.corrected)) } span { "corrected since" } } }
+                a.button.quiet href={ "/check?" (check.view.settings) "&show=disputed#disputes" } aria-label={ "See the disputes: " (check.view.name) } { "See the disputes" }
+            } } }
         }
     }
 }

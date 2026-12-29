@@ -22,8 +22,8 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use beam_accounts::{Account, AccountError, Checked, Decision, SavedView, Standing, Verdict};
 use beam_accounts::{MAX_REASON_CHARS, MAX_VIEW_NAME_CHARS};
-use beam_odata::{plan_check, Allowance, Check, Decided, EdmType, EntitySet, Outcome, Property, Side, Which};
-use beam_odata::{ALIKE_WIDTH, ITEM_WIDTH, TOTALS};
+use beam_odata::{plan_check, Allowance, Check, Claim, Decided, EdmType, EntitySet, Outcome, Property, Side, Which};
+use beam_odata::{ALIKE_WIDTH, CLAIMS, ITEM_WIDTH, TOTALS};
 use maud::{html, Markup};
 use serde::Deserialize;
 use serde_json::Value;
@@ -279,6 +279,22 @@ impl History {
             .collect()
     }
 
+    /// The first time each item was disputed: how it stood before anyone
+    /// corrected anything, and since when.
+    fn claims(&self) -> Vec<Claim> {
+        let mut seen = HashSet::new();
+        self.0
+            .iter()
+            .rev()
+            .filter(|d| d.verdict == Verdict::Dispute && seen.insert(&d.on.item))
+            .map(|d| Claim {
+                key: d.on.item.clone(),
+                amounts: d.on.amounts,
+                at: d.at.clone(),
+            })
+            .collect()
+    }
+
     /// By item, the newest first.
     fn by_item(&self) -> HashMap<&str, Vec<&Decision>> {
         let mut out: HashMap<&str, Vec<&Decision>> = HashMap::new();
@@ -337,6 +353,7 @@ fn item(row: Vec<Value>) -> Option<Item> {
 
 struct Found {
     totals: [f64; TOTALS],
+    disputes: Option<Disputes>,
     items: Vec<Item>,
     alike: Vec<(String, String)>,
 }
@@ -401,6 +418,45 @@ async fn totals(state: &Arc<AppState>, plan: &Check) -> Result<[f64; TOTALS], Qu
     Ok(totals)
 }
 
+/// What came of everything ever disputed on a check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Disputes {
+    pub agree: f64,
+    /// How much smaller the differences are than when first disputed.
+    pub corrected: f64,
+    pub waiting: f64,
+    pub waiting_size: f64,
+    /// The day the longest waiting was disputed.
+    pub since: Option<String>,
+    /// Open again: on other figures than were disputed, or asked about.
+    again: f64,
+    /// In neither list any more: settled or not, the lists cannot say.
+    gone: f64,
+    gone_size: f64,
+}
+
+/// `None` when nothing was ever disputed.
+async fn disputes(state: &Arc<AppState>, plan: &Check, history: &History) -> Result<Option<Disputes>, QueryFailure> {
+    let claims = history.claims();
+    if claims.is_empty() {
+        return Ok(None);
+    }
+    let (sql, params) = plan.claims(&claims);
+    let rows = feed::run(state, sql, &params, CLAIMS).await?;
+    let row = rows.first().ok_or(QueryFailure::Internal)?;
+    let number = |i: usize| row[i].as_f64().ok_or(QueryFailure::Rejected);
+    Ok(Some(Disputes {
+        agree: number(0)?,
+        corrected: number(1)?,
+        waiting: number(2)?,
+        waiting_size: number(3)?,
+        since: row[4].as_str().map(|at| at.get(..10).unwrap_or(at).to_string()),
+        again: number(5)?,
+        gone: number(6)?,
+        gone_size: number(7)?,
+    }))
+}
+
 /// Where a check stands, in a few figures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tally {
@@ -413,10 +469,14 @@ pub struct Tally {
     all_size: f64,
     /// Above zero when the second list is the heavier one.
     side: f64,
+    /// Open items that are only rows naming no item. Nobody can decide on
+    /// those; the list has to be corrected.
+    nameless: f64,
+    pub disputes: Option<Disputes>,
 }
 
 impl Tally {
-    fn new(totals: &[f64; TOTALS]) -> Self {
+    fn new(totals: &[f64; TOTALS], disputes: Option<Disputes>) -> Self {
         let [different, only_first, only_second, .., open_sum, open_size, all_size, accepted, disputed, _] = *totals;
         let problems = different + only_first + only_second;
         Self {
@@ -429,7 +489,14 @@ impl Tally {
             } else {
                 only_second - only_first
             },
+            nameless: f64::from(totals[12] > 0.0) + f64::from(totals[13] > 0.0),
+            disputes,
         }
+    }
+
+    /// Whether what is left can only be put right in the lists themselves.
+    pub fn only_nameless(&self) -> bool {
+        self.open > 0.0 && self.open == self.nameless
     }
 
     /// From -1 to 1: how much is undecided, towards the heavier list.
@@ -490,11 +557,17 @@ pub async fn saved_checks(state: &Arc<AppState>, account: &Account) -> Vec<Saved
             let work = tokio::spawn(async move {
                 for (key, check) in missing {
                     let generation = worker.engine.generation();
-                    let plan = History::of(&worker, &check).ok().and_then(|h| check.plan(&h));
-                    if let Some(plan) = plan {
-                        if let Ok(totals) = totals(&worker, &plan).await {
-                            worker.remember_tally(key, generation, Tally::new(&totals));
-                        }
+                    let Ok(history) = History::of(&worker, &check) else {
+                        continue;
+                    };
+                    let Some(plan) = check.plan(&history) else {
+                        continue;
+                    };
+                    let Ok(totals) = totals(&worker, &plan).await else {
+                        continue;
+                    };
+                    if let Ok(disputes) = disputes(&worker, &plan, &history).await {
+                        worker.remember_tally(key, generation, Tally::new(&totals, disputes));
                     }
                 }
                 drop(turn);
@@ -519,7 +592,7 @@ pub async fn saved_checks(state: &Arc<AppState>, account: &Account) -> Vec<Saved
         .collect()
 }
 
-async fn answer(state: &Arc<AppState>, plan: &Check, which: Which) -> Result<Found, QueryFailure> {
+async fn answer(state: &Arc<AppState>, plan: &Check, history: &History, which: Which) -> Result<Found, QueryFailure> {
     let totals = totals(state, plan).await?;
     let alike = if totals[1] > 0.0 && totals[2] > 0.0 {
         feed::run(state, plan.alike(PAIRS), &plan.params, ALIKE_WIDTH)
@@ -532,6 +605,7 @@ async fn answer(state: &Arc<AppState>, plan: &Check, which: Which) -> Result<Fou
     };
     Ok(Found {
         totals,
+        disputes: disputes(state, plan, history).await?,
         items: items(state, plan, which, LISTED).await?,
         alike,
     })
@@ -563,7 +637,7 @@ fn result(check: &Chosen, found: &Found) -> Markup {
     html! {
         section #result {
             h2.section { "Result" }
-            @let tally = Tally::new(&found.totals);
+            @let tally = Tally::new(&found.totals, None);
             @if problems > 0.0 {
                 div.balance {
                     (crate::today::beam(Some(tally.lean())))
@@ -575,7 +649,8 @@ fn result(check: &Chosen, found: &Found) -> Markup {
                             p.big { "Level: every difference is decided" }
                         }
                         (crate::today::progress(&tally))
-                        @if tally.open > 0.0 { p.hint { "The beam levels as you decide what to accept and what to dispute. " a href="#items" { "Start with the largest" } } }
+                        @if tally.only_nameless() { p.hint { "What is left are rows that name no item. Correct them in the list, then update its data." } }
+                        @else if tally.open > 0.0 { p.hint { "The beam levels as you decide what to accept and what to dispute. " a href="#items" { "Start with the largest" } } }
                     }
                 }
             }
@@ -839,8 +914,55 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
             }
             p.hint {
                 @if shown == Which::Open { "Downloads hold every item that does not agree" } @else { "Downloads hold the items under “" (words(shown)) "”" }
-                ", with decisions, reasons and names. Read one before you send it to the other party."
+                ", with decisions, reasons and names. They are for your own side."
                 @if amounts { " A difference is " (check.second.name) " less " (check.first.name) "." }
+            }
+            @if let Some(disputes) = &found.disputes { (came_of(check, disputes)) }
+        }
+    }
+}
+
+/// What came of the disputes, and the file to send the other side.
+fn came_of(check: &Chosen, disputes: &Disputes) -> Markup {
+    let amounts = check.amounts.is_some();
+    let count = |n: f64| {
+        if n == 1.0 {
+            "1 item".into()
+        } else {
+            format!("{} items", format_number(n))
+        }
+    };
+    html! {
+        section.panel #disputes {
+            h2 { "What came of the disputes" }
+            dl.outcomes {
+                @if disputes.waiting > 0.0 {
+                    div { dt { "Waiting for a correction" } dd {
+                        strong { (if amounts { format_number(disputes.waiting_size) } else { count(disputes.waiting) }) }
+                        span { @if amounts { (count(disputes.waiting)) ". " } @if let Some(since) = &disputes.since { "The first since " (since) "." } }
+                    } }
+                }
+                @if disputes.agree > 0.0 || disputes.corrected > 0.0 {
+                    div.good { dt { "Corrected since" } dd {
+                        strong { (if amounts { format_number(disputes.corrected) } else { count(disputes.agree) }) }
+                        @if amounts { span { (count(disputes.agree)) " now agree" @if disputes.agree == 1.0 { "s" } "." } }
+                    } }
+                }
+                @if disputes.again > 0.0 {
+                    div { dt { "To look into again" } dd { strong { (count(disputes.again)) } span { "The figures changed, or someone asked about them." } } }
+                }
+                @if disputes.gone > 0.0 {
+                    div { dt { "In neither list any more" } dd {
+                        strong { (if amounts { format_number(disputes.gone_size) } else { count(disputes.gone) }) }
+                        span { @if amounts { (count(disputes.gone)) ". " } "The lists cannot say whether it was settled." }
+                    } }
+                }
+            }
+            @if disputes.waiting > 0.0 {
+                div.actions {
+                    a.button.quiet href={ "/check/excel?" (check.settings()) "&show=disputed&send=yes" } { "Download for the other side" }
+                }
+                p.hint { "Only the disputed items, both amounts and your reasons. No names of people, and nothing else you decided. Many contracts limit how long you can dispute a bill, so look up yours and send it in time." }
             }
         }
     }
@@ -1096,7 +1218,9 @@ async fn render(
                 guessed = made.and_then(Result::ok);
                 let answered = match History::of(state, check) {
                     Ok(history) => match check.plan(&history) {
-                        Some(plan) => answer(state, &plan, shown).await.map(|found| (found, history)),
+                        Some(plan) => answer(state, &plan, &history, shown)
+                            .await
+                            .map(|found| (found, history)),
                         None => Err(QueryFailure::Rejected),
                     },
                     // Never a list that looks undecided because it could not look.
@@ -1197,7 +1321,13 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
     let Some(plan) = check.plan(&history) else {
         return refuse(StatusCode::BAD_REQUEST, "These columns cannot be checked.");
     };
-    let shown = which(chosen(&choices, "show")).unwrap_or(Which::Problems);
+    // Leaves the building: what the other side needs, and no more.
+    let send = !chosen(&choices, "send").is_empty();
+    let shown = if send {
+        Which::Disputed
+    } else {
+        which(chosen(&choices, "show")).unwrap_or(Which::Problems)
+    };
     let found = match items(&state, &plan, shown, EXPORT_LIMIT + 1).await {
         Ok(found) => found,
         Err(failure) => return refuse(StatusCode::SERVICE_UNAVAILABLE, failed(failure)),
@@ -1221,11 +1351,17 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
             column("Difference".into(), EdmType::Double),
         ]);
     }
-    columns.extend([
-        column(format!("{first} rows"), EdmType::Double),
-        column(format!("{second} rows"), EdmType::Double),
-    ]);
-    columns.extend(["Decision", "Reason", "Decided by", "Decided on"].map(|name| column(name.into(), EdmType::String)));
+    if send {
+        columns.push(column("Reason".into(), EdmType::String));
+    } else {
+        columns.extend([
+            column(format!("{first} rows"), EdmType::Double),
+            column(format!("{second} rows"), EdmType::Double),
+        ]);
+        let decision = ["Decision", "Reason", "Decided by", "Decided on"];
+        columns.extend(decision.map(|name| column(name.into(), EdmType::String)));
+    }
+    let total: f64 = found.iter().map(|item| item.difference).sum();
     let earlier = history.by_item();
     let rows: Vec<Vec<Value>> = found
         .into_iter()
@@ -1234,8 +1370,13 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
             if check.amounts.is_some() {
                 row.extend([item.amounts[0].into(), item.amounts[1].into(), item.difference.into()]);
             }
+            let all = item.key.as_deref().and_then(|key| earlier.get(key));
+            if send {
+                row.push(all.and_then(|all| all.first()).map(|d| d.reason.clone()).into());
+                return row;
+            }
             row.extend(item.rows.map(|n| Value::from(n as u64)));
-            let latest = item.key.as_deref().and_then(|key| earlier.get(key)?.first());
+            let latest = all.and_then(|all| all.first());
             row.extend(match latest {
                 Some(d) => {
                     let before = if item.stands || d.verdict == Verdict::Ask {
@@ -1282,9 +1423,14 @@ async fn download(State(state): App, Query(choices): Query<Choices>, headers: He
         sort: None,
         made_at: export::made_at(),
         as_of: (!ages.is_empty()).then(|| ages.join("; ")),
-        meanings: vec![("Difference".into(), format!("{second} less {first}"))],
+        meanings: if check.amounts.is_some() {
+            let total = format!("{second} less {first}. All of them: {}", signed_number(total));
+            vec![("Difference".into(), total)]
+        } else {
+            Vec::new()
+        },
     };
-    export::download(kind, "check", columns, rows, about).await
+    export::download(kind, if send { "disputed" } else { "check" }, columns, rows, about).await
 }
 
 /// Records one decision about the items ticked. The figures are read again

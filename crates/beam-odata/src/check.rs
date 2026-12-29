@@ -71,6 +71,16 @@ pub struct Decided {
     pub disputed: bool,
 }
 
+/// What was first disputed about an item, to see what came of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Claim {
+    /// As [`Check::items`] gives it.
+    pub key: String,
+    pub amounts: [Option<f64>; 2],
+    /// When, as text that sorts by time.
+    pub at: String,
+}
+
 /// Which items to read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
@@ -104,6 +114,9 @@ pub const ITEM_WIDTH: usize = 11;
 /// Values in a row of [`Check::alike`]: an item only in the first list, and
 /// one only in the second that differs in signs or leading zeros alone.
 pub const ALIKE_WIDTH: usize = 2;
+
+/// Values in the row of [`Check::claims`].
+pub const CLAIMS: usize = 8;
 
 /// SQL that answers one check. Each statement reads both lists again.
 #[derive(Debug, Clone, PartialEq)]
@@ -247,6 +260,35 @@ impl Check {
         ]
         .map(|f| format!("CAST(coalesce({f}, 0) AS DOUBLE)"));
         format!("{} SELECT {} FROM j", self.matched, figures.join(", "))
+    }
+
+    /// What came of `claims`, and the values to bind. One row: items that
+    /// agree now, and by how much differences shrank on every item still in
+    /// a list; items still disputed, what they come to, and the first day
+    /// one of them was; items open again; items in neither list any more, and what they came to.
+    pub fn claims(&self, claims: &[Claim]) -> (String, Vec<Literal>) {
+        let claims = claims.iter().map(|c| {
+            let was = c.amounts[1].unwrap_or(0.0) - c.amounts[0].unwrap_or(0.0);
+            json!({ "k": c.key, "w": was.abs(), "t": c.at })
+        });
+        let mut params = self.params.clone();
+        params.push(Literal::Text(Value::from_iter(claims).to_string()));
+        let sql = format!(
+            "{}, q AS (SELECT unnest(from_json(?, '[{{\"k\":\"VARCHAR\",\"w\":\"DOUBLE\",\"t\":\"VARCHAR\"}}]')) AS c), \
+             s AS (SELECT q.c.w AS was, q.c.t AS since, abs(j.d) AS now, \
+             CASE WHEN j.k IS NULL THEN 'gone' WHEN j.outcome = 'agree' THEN 'agree' \
+             ELSE coalesce(j.stands, 'again') END AS state FROM q LEFT JOIN j ON j.k = q.c.k) \
+             SELECT CAST(count(*) FILTER (WHERE state = 'agree') AS DOUBLE), \
+             CAST(coalesce(sum(was - now) FILTER (WHERE state <> 'gone' AND was > now), 0) AS DOUBLE), \
+             CAST(count(*) FILTER (WHERE state = 'dispute') AS DOUBLE), \
+             CAST(coalesce(sum(now) FILTER (WHERE state = 'dispute'), 0) AS DOUBLE), \
+             min(since) FILTER (WHERE state = 'dispute'), \
+             CAST(count(*) FILTER (WHERE state = 'again') AS DOUBLE), \
+             CAST(count(*) FILTER (WHERE state = 'gone') AS DOUBLE), \
+             CAST(coalesce(sum(was) FILTER (WHERE state = 'gone'), 0) AS DOUBLE) FROM s",
+            self.matched
+        );
+        (sql, params)
     }
 
     /// The items asked for, largest difference first.

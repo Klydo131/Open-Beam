@@ -56,6 +56,7 @@ pub fn icon(name: &str) -> Markup {
         "developers" => "M8 7l-5 5 5 5M16 7l5 5-5 5M13.500 5l-3 14",
         "settings" => "M4 7h9M17 7h3M15 5v4M4 17h3M11 17h9M9 15v4M4 12h16",
         "done" => "M5 12.500l4.500 4.500L19 7.500",
+        "sent" => "M21 3L10 14M21 3l-7 18-4-7-7-4z",
         "menu" => "M4 7h16M4 12h16M4 17h16",
         _ => "",
     };
