@@ -30,6 +30,9 @@ is for your company or your contract to say.
 3. Under **Match**, choose the column that names the item in each list, such as
    the order number, and the amounts that should be equal. Leave the amounts
    out to check only which items are there.
+   If one number covers several things, such as an order with several parts,
+   choose a second column too, such as the part. Otherwise the parts are added
+   up, and a missing one can hide behind an extra one.
 4. If small differences do not matter, type what to allow: an amount such as
    `5`, or a share of the first amount such as `2%`.
 5. Select **Check**.

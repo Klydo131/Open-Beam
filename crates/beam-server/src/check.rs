@@ -85,6 +85,8 @@ struct Chosen {
     first: EntitySet,
     second: EntitySet,
     items: (String, String),
+    /// A second column that names the item together with the first.
+    also: Option<(String, String)>,
     amounts: Option<(String, String)>,
     /// As typed: `5` or `2%`.
     allow: String,
@@ -185,8 +187,19 @@ fn read(state: &AppState, account: &Account, choices: &Choices) -> (Step, Option
             }
         }
     };
+    let also = match (chosen(choices, "first_also"), chosen(choices, "second_also")) {
+        ("", "") => None,
+        (a, b) => match (column(&first, a), column(&second, b)) {
+            (Some(a), Some(b)) if a.0 != first_item.0 && b.0 != second_item.0 => Some((a.0, b.0)),
+            _ => {
+                let why = "To match a second column too, choose another one in both lists. Or leave both out.";
+                return (Step::Lists(first, second), Some(why));
+            }
+        },
+    };
     let check = Chosen {
         limit,
+        also,
         first,
         second,
         items: (first_item.0, second_item.0),
@@ -199,14 +212,17 @@ fn read(state: &AppState, account: &Account, choices: &Choices) -> (Step, Option
 
 impl Chosen {
     fn plan(&self, history: &History) -> Option<Check> {
-        let side = |set, item, amount| Side { set, item, amount };
-        let (a, b) = match &self.amounts {
-            Some((a, b)) => (Some(a.as_str()), Some(b.as_str())),
-            None => (None, None),
+        let side = |set, item, also, amount| Side {
+            set,
+            item,
+            also,
+            amount,
         };
+        let both = |pair: &'_ Option<(String, String)>| pair.clone().unzip();
+        let ((a, b), (also_a, also_b)) = (both(&self.amounts), both(&self.also));
         plan_check(
-            side(&self.first, &self.items.0, a),
-            side(&self.second, &self.items.1, b),
+            side(&self.first, &self.items.0, also_a.as_deref(), a.as_deref()),
+            side(&self.second, &self.items.1, also_b.as_deref(), b.as_deref()),
             self.allowance,
             self.limit.as_ref().map(|(column, days)| Limit {
                 column,
@@ -223,6 +239,7 @@ impl Chosen {
         let (a, b) = self.amounts.clone().unwrap_or_default();
         form_urlencoded::Serializer::new(String::new())
             .extend_pairs([&self.items.0, &self.items.1, &a, &b].map(|name| ("c", name)))
+            .extend_pairs(self.also.iter().flat_map(|(a, b)| [("c", a), ("c", b)]))
             .finish()
     }
 
@@ -252,12 +269,15 @@ impl Chosen {
             Some((dated, days)) => (dated.clone(), days.to_string()),
             None => Default::default(),
         };
+        let (also_a, also_b) = self.also.clone().unwrap_or_default();
         let mut out = form_urlencoded::Serializer::new(String::new());
         for (key, value) in [
             ("first", &self.first.name),
             ("second", &self.second.name),
             ("first_item", &self.items.0),
             ("second_item", &self.items.1),
+            ("first_also", &also_a),
+            ("second_also", &also_b),
             ("first_amount", &a),
             ("second_amount", &b),
             ("allow", &self.allow),
@@ -280,13 +300,19 @@ impl Chosen {
         }
     }
 
+    /// `order with po_no and part with part`.
+    fn matching(&self) -> String {
+        let mut text = format!("{} with {}", self.items.0, self.items.1);
+        if let Some((a, b)) = &self.also {
+            text.push_str(&format!(" and {a} with {b}"));
+        }
+        text
+    }
+
     /// What was compared, for whoever reads a copy of the result.
     fn described(&self) -> String {
         let (a, b) = (&self.first.name, &self.second.name);
-        let mut text = format!(
-            "{a} checked against {b}, matching {} with {}",
-            self.items.0, self.items.1
-        );
+        let mut text = format!("{a} checked against {b}, matching {}", self.matching());
         if let Some((x, y)) = &self.amounts {
             text.push_str(&format!(" and comparing {x} with {y}"));
             if !self.allow.is_empty() {
@@ -795,6 +821,9 @@ fn result(check: &Chosen, found: &Found) -> Markup {
                     ul.plain { @for (a, b) in &found.alike { li { (a) " in " (first) ", " (b) " in " (second) } } }
                 }
             }
+            @if amounts && many_first > 0.0 && many_second > 0.0 && check.also.is_none() {
+                p.notice { "Some items are on several rows, and their amounts were added up. If those rows are different things, such as the parts on one order, a missing one can hide behind an extra one. Match a second column too, under Change this check." }
+            }
             @for (name, many, blank, column) in [(first, many_first, blank_first, &check.items.0), (second, many_second, blank_second, &check.items.1)] {
                 @if many > 0.0 && amounts { p.hint { (format_number(many)) @if many == 1.0 { " item is" } @else { " items are" } " on several rows of " (name) "; the amounts were added up." } }
                 @if blank > 0.0 { p.hint { (format_number(blank)) @if blank == 1.0 { " row" } @else { " rows" } " of " (name) @if blank == 1.0 { " has" } @else { " have" } " nothing in " (column) " and cannot be matched." } }
@@ -1017,6 +1046,7 @@ fn list(check: &Chosen, found: &Found, history: &History, view: &View, csrf: &st
                 }
             }
             @if shown == Which::Disputed && amounts && disputed > 0.0 { p.hint { "The disputed differences come to " strong { (signed_number(disputed_sum)) } "." } }
+            @if let (Some(_), false) = (&check.also, found.items.is_empty()) { p.hint { "An amount opens every row with the same " (check.items.0) "." } }
             @if found.items.is_empty() {
                 p.hint { "None." }
             } @else {
@@ -1266,6 +1296,7 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
         (true, false) => "The names do not say which column names the item, so choose it in both lists. The amounts are suggested from their names.",
         (true, true) => "The names do not say which columns to use, so choose them.",
     };
+    let also = job.and_then(|job| job.also(first, second, &item)).unwrap_or_default();
     let field = |id: &str, set: &EntitySet, numbers: bool, value: &str| {
         let names = all(set, numbers);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1290,6 +1321,14 @@ fn columns_form(first: &EntitySet, second: &EntitySet, choices: &Choices, again:
                 (field("first_item", first, false, &item.0))
                 (field("second_item", second, false, &item.1))
                 @if let Some(job) = job { p.hint { (job.advice) } }
+            }
+            fieldset {
+                legend { (job.map_or("Is a second column needed, such as the part on an order? (optional)", |job| job.second)) }
+                @for (id, set, value) in [("first_also", first, also.0), ("second_also", second, also.1)] {
+                    @let names = all(set, false);
+                    @let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    (select(id, &format!("In {}", set.name), &names, &picked(id, value), "No, one is enough", false))
+                }
             }
             fieldset {
                 legend { (job.map_or("What should be equal, such as a quantity or an amount?", |job| job.amount)) }
@@ -1483,7 +1522,7 @@ async fn render(
             (guess_form(check, totals, choices))
             details.panel { summary { "Change this check" } (steps) }
         } @else if let (Step::Ready(check), Some((found, history))) = (&step, &found) {
-            p { strong { (check.first.name) } " against " strong { (check.second.name) } ", matching " (check.items.0) " with " (check.items.1)
+            p { strong { (check.first.name) } " against " strong { (check.second.name) } ", matching " (check.matching())
                 @if let Some((a, b)) = &check.amounts { ", comparing " (a) " with " (b) @if !check.allow.is_empty() { ", allowing " (check.allow) } }
                 @if let Some((dated, days)) = &check.limit { ", to dispute within " (days) " days of " (dated) } "." }
             @if let Some(guess) = &guessed { (compared(check, &found.totals, guess)) }

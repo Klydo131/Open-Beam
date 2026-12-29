@@ -18,15 +18,20 @@ pub struct Job {
     /// What to know before trusting the answer.
     pub advice: &'static str,
     pub item: &'static str,
+    pub second: &'static str,
     pub amount: &'static str,
     /// Words that name the item. Both lists have to name it the same way, so
     /// the first line that settles it in both is used.
     items: &'static [&'static [&'static str]],
+    /// Words that name what an item is split into, matched together with it.
+    also: &'static [&'static str],
     /// Words that name the amount in each list, the clearest first.
     amounts: [&'static [&'static [&'static str]]; 2],
     /// Words that say a number is something else.
     not_amounts: &'static [&'static str],
 }
+
+const PARTS: &[&str] = &["sku", "part", "item", "material", "article", "product"];
 
 pub const JOBS: [Job; 3] = [
     Job {
@@ -39,6 +44,7 @@ pub const JOBS: [Job; 3] = [
         ],
         advice: "Both lists need the same shipment number, and amounts in one currency. Compare both with tax or both without.",
         item: "Which column is the shipment number?",
+        second: "Is one shipment several charges, in both lists? Which column says which? (optional)",
         amount: "Which column is the price of the shipment?",
         items: &[
             &["shipment", "consignment"],
@@ -47,6 +53,7 @@ pub const JOBS: [Job; 3] = [
             &["load", "job"],
             &["order", "po"],
         ],
+        also: &[],
         amounts: [
             &[
                 &["agreed", "contracted", "quoted", "expected"],
@@ -72,14 +79,16 @@ pub const JOBS: [Job; 3] = [
             "What you ordered, with the quantity",
             "What arrived, with the quantity counted at the door",
         ],
-        advice: "Rows with the same number are added up. If one order holds several parts, a missing part can hide behind an extra one: compare by part, or keep order and part together in one column of the file.",
+        advice: "Rows with the same number are added up. If one order holds several parts, choose the part below too, or a missing part can hide behind an extra one.",
         item: "Which column is the order or part number?",
+        second: "Which column is the part on the order? (optional)",
         amount: "Which column is the quantity?",
         items: &[
             &["order", "po"],
-            &["sku", "part", "item", "material", "article", "product"],
+            PARTS,
             &["delivery", "shipment", "asn"],
         ],
+        also: PARTS,
         amounts: [
             &[&["ordered"], &["qty", "quantity", "pieces", "pcs", "units"]],
             &[
@@ -94,10 +103,12 @@ pub const JOBS: [Job; 3] = [
         title: "A stock count",
         finds: "Parts to count again, and parts the system does not know",
         files: ["What the system says you have", "What was counted"],
-        advice: "Take the system figures at the time of the count, or everything moved since will look like a mistake. Rows with the same part are added up over all places.",
+        advice: "Take the system figures at the time of the count, or everything moved since will look like a mistake. Rows with the same part are added up over all places, unless you choose the place below too.",
         item: "Which column is the part number?",
+        second: "Which column is the place, such as the shelf or the warehouse? (optional)",
         amount: "Which column is the quantity?",
-        items: &[&["sku", "part", "item", "material", "article", "product"]],
+        items: &[PARTS],
+        also: &["location", "bin", "shelf", "warehouse", "site"],
         amounts: [
             &[
                 &["system", "book", "on hand", "onhand", "expected"],
@@ -206,14 +217,21 @@ fn only<'a>(columns: &[(&'a Property, String)], any: &[&str]) -> Option<&'a str>
 impl Job {
     /// The columns that name the item in both lists.
     pub fn items<'a>(&self, first: &'a EntitySet, second: &'a EntitySet) -> Option<(&'a str, &'a str)> {
-        let columns = |set: &'a EntitySet| -> Vec<(&'a Property, String)> {
-            let fits = |p: &&Property| !matches!(p.edm, EdmType::Boolean | EdmType::Date | EdmType::DateTimeOffset);
-            named(set, fits, |words| !has(words, NOT_ITEMS))
-        };
-        let (first, second) = (columns(first), columns(second));
+        let (first, second) = (names(first), names(second));
         self.items
             .iter()
             .find_map(|any| Some((only(&first, any)?, only(&second, any)?)))
+    }
+
+    /// The columns to match together with `item`, when both lists have them.
+    pub fn also<'a>(
+        &self,
+        first: &'a EntitySet,
+        second: &'a EntitySet,
+        item: &(String, String),
+    ) -> Option<(&'a str, &'a str)> {
+        let also = (only(&names(first), self.also)?, only(&names(second), self.also)?);
+        (!item.0.is_empty() && also.0 != item.0 && also.1 != item.1).then_some(also)
     }
 
     /// The amounts to compare, only when both are clear.
@@ -233,6 +251,12 @@ impl Job {
         };
         Some((find(first, self.amounts[0])?, find(second, self.amounts[1])?))
     }
+}
+
+/// Columns that can name an item.
+fn names(set: &EntitySet) -> Vec<(&Property, String)> {
+    let fits = |p: &&Property| !matches!(p.edm, EdmType::Boolean | EdmType::Date | EdmType::DateTimeOffset);
+    named(set, fits, |words| !has(words, NOT_ITEMS))
 }
 
 fn named(set: &EntitySet, fits: impl Fn(&&Property) -> bool, says: impl Fn(&str) -> bool) -> Vec<(&Property, String)> {

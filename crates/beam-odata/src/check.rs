@@ -12,12 +12,14 @@ use crate::query::QueryError;
 use crate::{quote_ident, EdmType, EntitySet, Literal};
 use serde_json::{json, Value};
 
-/// One of the two lists: the column that names the item and, unless only
-/// presence is checked, the amount to compare.
+/// One of the two lists: the column that names the item, a second one where
+/// one is not enough, such as the part on an order, and, unless only presence
+/// is checked, the amount to compare.
 #[derive(Debug, Clone, Copy)]
 pub struct Side<'a> {
     pub set: &'a EntitySet,
     pub item: &'a str,
+    pub also: Option<&'a str>,
     pub amount: Option<&'a str>,
 }
 
@@ -194,12 +196,25 @@ fn grouped(side: Side, date: Option<&str>) -> Result<String, QueryError> {
             format!("CAST({} AS DATE)", quote_ident(&date.name))
         }
     };
+    // With a second column both make up the item. Dots in the second
+    // are doubled, so the last single one always parts the two.
+    let (label, key, also) = match side.also {
+        None => ("trim(raw)", "upper(trim(raw))", "NULL".to_string()),
+        Some(name) => {
+            let also = find(name)?;
+            (
+                "trim(raw) || ' · ' || coalesce(nullif(trim(also), ''), '–')",
+                "upper(nullif(trim(raw), '') || ' · ' || replace(coalesce(trim(also), ''), '·', '··'))",
+                read(&also.name, also.edm),
+            )
+        }
+    };
     // Of several rows, the one whose time runs out first.
     Ok(format!(
-        "SELECT k, min(trim(raw)) AS item, CASE WHEN count(DISTINCT raw) = 1 THEN min(raw) END AS raw, \
+        "SELECT k, min(label) AS item, CASE WHEN count(DISTINCT raw) = 1 THEN min(raw) END AS raw, \
          count(*) AS n, CAST(sum(amount) AS DOUBLE) AS v, min(day) AS day \
-         FROM (SELECT raw, nullif(upper(trim(raw)), '') AS k, amount, day \
-         FROM (SELECT {} AS raw, {amount} AS amount, {date} AS day FROM {})) GROUP BY k",
+         FROM (SELECT raw, {label} AS label, nullif({key}, '') AS k, amount, day \
+         FROM (SELECT {} AS raw, {also} AS also, {amount} AS amount, {date} AS day FROM {})) GROUP BY k",
         read(&item.name, item.edm),
         side.set.from_sql()
     ))

@@ -1878,6 +1878,93 @@ async fn a_ready_made_check_suggests_columns_only_when_their_names_settle_it() {
 }
 
 #[tokio::test]
+async fn a_missing_part_does_not_hide_behind_an_extra_one_on_the_same_order() {
+    let site = site(false, 100);
+    let bob = sign_in(&site, "bob", USER_PASSWORD).await;
+    let (cookie, csrf) = (&bob.0, &bob.1);
+    // P1 is two bolts short and two nuts over; P2 agrees whatever the
+    // capitals; P3 has a row with no part; the last row names no order.
+    // The dots make two pairs that would read the same if simply joined.
+    let ordered = "po,part,qty\nP1,bolt,5\nP1,nut,5\nP2,Bolt,1\nP2,Bolt,2\nP3,,4\nX,y · z,1\n,bolt,9\n";
+    let arrived = "po_no,sku,received\nP1,bolt,3\nP1,nut,7\np2, BOLT ,3\nP3,,4\nX · y,z,1\n";
+    upload(&site, cookie, csrf, "ordered.csv", ordered.as_bytes(), "ordered").await;
+    upload(&site, cookie, csrf, "arrived.csv", arrived.as_bytes(), "arrived").await;
+    let one = "first=ordered&second=arrived&first_item=po&second_item=po_no&first_amount=qty&second_amount=received";
+    let two = one.replace("&first_amount", "&first_also=part&second_also=sku&first_amount");
+    let load = |uri: String| {
+        let site = &site;
+        async move { get(site, &uri, Some(cookie)).await.body }
+    };
+
+    // By order alone P1 agrees, and the page says what that can hide.
+    let page = load(format!("/check?{one}")).await;
+    assert!(
+        page.contains("<strong>3</strong><span>agree</span>") && page.matches("Match a second column too").count() == 1
+    );
+
+    let page = load(format!("/check?{two}")).await;
+    assert!(
+        page.contains("<strong>2</strong><span>agree</span>") && !page.contains("Match a second column too"),
+        "{page}"
+    );
+    assert!(page.contains("matching po with po_no and part with sku"));
+    assert!(page.contains("An amount opens every row with the same po."));
+    let rows = check_rows(&site, cookie, &two).await;
+    let mut found: Vec<(&str, &str)> = rows[1..].iter().map(|r| (r[0].as_str(), r[1].as_str())).collect();
+    found.sort();
+    let (gone, extra) = ("Only in ordered", "Only in arrived");
+    let want = [
+        ("", gone),
+        ("P1 · bolt", "Different"),
+        ("P1 · nut", "Different"),
+        ("X · y · z", extra),
+        ("X · y · z", gone),
+    ];
+    assert_eq!(found, want);
+    assert!(load(format!("/check?{two}&show=agree")).await.contains("P3 · –"));
+
+    // A decision is about the pair, and stays with checks that match by it.
+    let tick = tick_of(&page, "P1 · BOLT");
+    let fields = [
+        ("settings", two.as_str()),
+        ("item", &tick),
+        ("verdict", "dispute"),
+        ("reason", "Two short"),
+    ];
+    submit(&site, cookie, csrf, "/check/decide", &fields).await;
+    assert!(load(format!("/check?{two}&show=disputed")).await.contains("Two short"));
+    assert!(!load(format!("/check?{one}")).await.contains("id=\"disputes\""));
+
+    // Both or neither, and never the same column twice.
+    for wrong in [
+        "&first_also=part",
+        "&first_also=po&second_also=sku",
+        "&first_also=part&second_also=nothing",
+    ] {
+        let page = get(&site, &format!("/check?{one}{wrong}"), Some(cookie)).await;
+        assert!(
+            page.status == StatusCode::BAD_REQUEST && page.body.contains("To match a second column too"),
+            "{wrong}"
+        );
+    }
+
+    // The ready-made check chooses the part by itself.
+    let page = load("/check?kind=goods&first=ordered&second=arrived".into()).await;
+    let picked = |id: &str, name: &str| {
+        let field = page
+            .split(&format!("<select id=\"{id}\""))
+            .nth(1)
+            .unwrap()
+            .split("</select>")
+            .next()
+            .unwrap();
+        field.contains(&format!("value=\"{name}\" selected"))
+    };
+    assert!(picked("first_item", "po") && picked("second_item", "po_no"));
+    assert!(picked("first_also", "part") && picked("second_also", "sku"));
+}
+
+#[tokio::test]
 async fn a_time_limit_for_disputing_is_counted_from_the_date_of_each_bill() {
     let site = site(false, 100);
     let bob = sign_in(&site, "bob", USER_PASSWORD).await;
