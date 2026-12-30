@@ -230,6 +230,13 @@ pub async fn proposal(
         @match &found {
             Ok(found) => {
                 p.lead { "From " strong { (draft.original_name) } ". Nothing changes until you press " strong { "Use this version" } "." }
+                @if let Some(left_out) = crate::lines::LeftOut::kept(&draft.left_out) {
+                    p.hint {
+                        (crate::chart::format_number(left_out.lines.len() as f64)) " lines of the file that are not rows are left out, such as a heading or a total. "
+                        a href={ "/data/drafts/" (id) } { "See them" }
+                    }
+                    (crate::review::totals_said(&left_out))
+                }
                 (difference(found, &at, "Now", "New version"))
                 @if found.is_same() {
                     p { "There is nothing to update. " a href={ "/datasets/" (name) } { "Back to " (name) } }
@@ -297,6 +304,7 @@ pub async fn approve(
     let done = tokio::task::spawn_blocking(move || {
         let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let state = &*worker;
+        let _file = crate::review::DRAFT_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // Read again now that nobody else can change them.
         let (Ok(Some(draft)), Ok(Some(upload))) = (state.accounts.draft(id), state.accounts.upload_named(&dataset))
         else {

@@ -262,6 +262,9 @@ pub struct Draft {
     /// How the server made it from other datasets; `None` for a file someone
     /// added. It becomes the dataset's first description.
     pub origin: Option<String>,
+    /// Lines of the file that are not rows, such as a heading or a total,
+    /// as the server wrote them down. With them the file can be made whole.
+    pub left_out: Option<String>,
 }
 
 /// A personal API token as listed in Settings. The secret itself is shown
@@ -292,7 +295,7 @@ pub const MAX_TOKENS: i64 = 20;
 const UPLOAD_COLUMNS: &str =
     "id, name, owner_id, file, created_at, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates, \
      coalesce(version_at, created_at), previous_file, previous_at";
-const DRAFT_COLUMNS: &str = "id, owner_id, file, original_name, created_at, origin";
+const DRAFT_COLUMNS: &str = "id, owner_id, file, original_name, created_at, origin, left_out";
 
 pub const MAX_PROFILE_CHARS: usize = 64;
 /// Longest description of a dataset or a column.
@@ -500,9 +503,12 @@ impl Store {
             ("uploads", "version_at", "TEXT"),
             ("uploads", "previous_file", "TEXT"),
             ("uploads", "previous_at", "TEXT"),
+            ("uploads", "left_out", "TEXT"),
+            ("uploads", "previous_left_out", "TEXT"),
             ("api_tokens", "expires_at", "TEXT"),
             ("api_tokens", "datasets", "TEXT"),
             ("drafts", "origin", "TEXT"),
+            ("drafts", "left_out", "TEXT"),
             ("questions", "verified_rows", "INTEGER"),
             ("questions", "verified_digest", "TEXT"),
         ] {
@@ -961,18 +967,33 @@ impl Store {
         file: &str,
         original_name: &str,
         origin: Option<&str>,
+        left_out: Option<&str>,
     ) -> Result<Draft, AccountError> {
         let original: String = original_name.chars().filter(|c| !c.is_control()).take(200).collect();
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO drafts (owner_id, file, original_name, origin) VALUES (?1, ?2, ?3, ?4)",
-            params![owner, file, original, origin],
+            "INSERT INTO drafts (owner_id, file, original_name, origin, left_out) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![owner, file, original, origin, left_out],
         )?;
         Ok(conn.query_row(
             &format!("SELECT {DRAFT_COLUMNS} FROM drafts WHERE id = ?1"),
             [conn.last_insert_rowid()],
             read_draft,
         )?)
+    }
+
+    /// Points a draft at its file read another way, and says which lines were
+    /// left out this time. `was` is the file it is made from: if another
+    /// click came first, nothing changes.
+    pub fn reread_draft(&self, id: i64, was: &str, file: &str, left_out: Option<&str>) -> Result<(), AccountError> {
+        let changed = self.conn().execute(
+            "UPDATE drafts SET file = ?3, left_out = ?4 WHERE id = ?1 AND file = ?2",
+            params![id, was, file, left_out],
+        )?;
+        if changed == 0 {
+            return Err(AccountError::UploadNotFound);
+        }
+        Ok(())
     }
 
     pub fn draft(&self, id: i64) -> Result<Option<Draft>, AccountError> {
@@ -1019,17 +1040,18 @@ impl Store {
     pub fn save_draft(&self, draft: i64, name: &str, cleaning: Cleaning) -> Result<Upload, AccountError> {
         let mut conn = self.conn();
         let transaction = conn.transaction()?;
-        let found: Option<(i64, String, Option<String>)> = transaction
+        let found: Option<(i64, String, Option<String>, Option<String>)> = transaction
             .query_row(
-                "SELECT owner_id, file, origin || ' Made on ' || date(created_at) || ' (UTC).' FROM drafts WHERE id = ?1",
+                "SELECT owner_id, file, origin || ' Made on ' || date(created_at) || ' (UTC).', left_out
+                 FROM drafts WHERE id = ?1",
                 [draft],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
-        let (owner, file, origin) = found.ok_or(AccountError::UploadNotFound)?;
+        let (owner, file, origin, left_out) = found.ok_or(AccountError::UploadNotFound)?;
         let inserted = transaction.execute(
-            "INSERT INTO uploads (name, owner_id, file, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO uploads (name, owner_id, file, drop_empty_rows, drop_duplicate_rows, read_as, strict_dates, left_out)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 name,
                 owner,
@@ -1037,7 +1059,8 @@ impl Store {
                 cleaning.drop_empty_rows,
                 cleaning.drop_duplicate_rows,
                 cleaning.read_as_text(),
-                cleaning.strict_dates
+                cleaning.strict_dates,
+                left_out
             ],
         );
         match inserted {
@@ -1080,8 +1103,10 @@ impl Store {
     pub fn new_version(&self, draft: i64, upload: i64, cleaning: &Cleaning) -> Result<Option<String>, AccountError> {
         let mut conn = self.conn();
         let transaction = conn.transaction()?;
-        let file: String = transaction
-            .query_row("SELECT file FROM drafts WHERE id = ?1", [draft], |row| row.get(0))
+        let (file, left_out): (String, Option<String>) = transaction
+            .query_row("SELECT file, left_out FROM drafts WHERE id = ?1", [draft], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?
             .ok_or(AccountError::UploadNotFound)?;
         let unkept: Option<String> = transaction
@@ -1092,9 +1117,10 @@ impl Store {
             .ok_or(AccountError::UploadNotFound)?;
         transaction.execute(
             "UPDATE uploads SET previous_file = file, previous_at = coalesce(version_at, created_at),
-                    file = ?2, version_at = datetime('now'), read_as = ?3
+                    previous_left_out = left_out,
+                    file = ?2, version_at = datetime('now'), read_as = ?3, left_out = ?4
              WHERE id = ?1",
-            params![upload, file, cleaning.read_as_text()],
+            params![upload, file, cleaning.read_as_text(), left_out],
         )?;
         transaction.execute("DELETE FROM drafts WHERE id = ?1", [draft])?;
         transaction.commit()?;
@@ -1106,7 +1132,8 @@ impl Store {
     pub fn swap_versions(&self, upload: i64) -> Result<(), AccountError> {
         let changed = self.conn().execute(
             "UPDATE uploads SET file = previous_file, version_at = previous_at,
-                    previous_file = file, previous_at = coalesce(version_at, created_at)
+                    previous_file = file, previous_at = coalesce(version_at, created_at),
+                    left_out = previous_left_out, previous_left_out = left_out
              WHERE id = ?1 AND previous_file IS NOT NULL",
             [upload],
         )?;
@@ -1125,6 +1152,16 @@ impl Store {
                 read_upload,
             )
             .optional()?)
+    }
+
+    /// The lines left out of an upload's file. Asked for on its own, because
+    /// they can be long and every page lists the uploads.
+    pub fn left_out(&self, upload: i64) -> Result<Option<String>, AccountError> {
+        Ok(self
+            .conn()
+            .query_row("SELECT left_out FROM uploads WHERE id = ?1", [upload], |row| row.get(0))
+            .optional()?
+            .flatten())
     }
 
     pub fn delete_upload(&self, id: i64) -> Result<(), AccountError> {
@@ -1297,6 +1334,7 @@ fn read_draft(row: &Row<'_>) -> rusqlite::Result<Draft> {
         original_name: row.get(3)?,
         created_at: row.get(4)?,
         origin: row.get(5)?,
+        left_out: row.get(6)?,
     })
 }
 
@@ -2376,7 +2414,9 @@ mod tests {
         // A new dataset that reuses a free name starts with nothing, even if
         // notes were left behind by a built-in dataset of that name.
         store.set_note("ledger", "", "Old built-in ledger.", admin.id).unwrap();
-        let draft = store.create_draft(admin.id, "b2.csv", "ledger.csv", None).unwrap();
+        let draft = store
+            .create_draft(admin.id, "b2.csv", "ledger.csv", None, None)
+            .unwrap();
         store.save_draft(draft.id, "ledger", Cleaning::default()).unwrap();
         assert!(store.notes("ledger").unwrap().is_empty());
 
@@ -2418,7 +2458,7 @@ mod tests {
         let (store, admin) = store_with_admin();
         let origin = "The rows of a, then the rows of b.";
         let made = store
-            .create_draft(admin.id, "c1.parquet", "a and b", Some(origin))
+            .create_draft(admin.id, "c1.parquet", "a and b", Some(origin), None)
             .unwrap();
         assert_eq!(made.origin.as_deref(), Some(origin));
         store.set_note("both", "", "About an older dataset.", admin.id).unwrap();
@@ -2429,7 +2469,7 @@ mod tests {
         assert_eq!(notes[0].text, format!("{origin} Made on {made_on} (UTC)."));
         assert_eq!(notes[0].updated_by.as_deref(), Some("ada"));
         // A file someone added has nothing written about it yet.
-        let file = store.create_draft(admin.id, "c2.csv", "c.csv", None).unwrap();
+        let file = store.create_draft(admin.id, "c2.csv", "c.csv", None, None).unwrap();
         store.save_draft(file.id, "plain", Cleaning::default()).unwrap();
         assert!(store.notes("plain").unwrap().is_empty());
     }
@@ -2602,7 +2642,7 @@ mod tests {
     #[test]
     fn a_new_version_keeps_the_dataset_and_one_file_before_it() {
         let (store, admin) = store_with_admin();
-        let draft = |file: &str| store.create_draft(admin.id, file, file, None).unwrap().id;
+        let draft = |file: &str| store.create_draft(admin.id, file, file, None, None).unwrap().id;
         let saved = store.save_draft(draft("v1.csv"), "sales", Cleaning::default()).unwrap();
         assert_eq!((&saved.version_at, &saved.previous), (&saved.created_at, &None));
         assert!(store.swap_versions(saved.id).is_err(), "nothing to go back to");
@@ -2639,7 +2679,9 @@ mod tests {
     #[test]
     fn drafts_are_saved_into_datasets_all_or_nothing() {
         let (store, admin) = store_with_admin();
-        let draft = store.create_draft(admin.id, "f1.csv", "Budget\u{0}.csv", None).unwrap();
+        let draft = store
+            .create_draft(admin.id, "f1.csv", "Budget\u{0}.csv", None, None)
+            .unwrap();
         assert_eq!(draft.original_name, "Budget.csv", "control characters are dropped");
         assert_eq!(store.drafts_of(admin.id).unwrap(), vec![draft.clone()]);
         assert!(store.uploads().unwrap().is_empty(), "a draft is not a dataset");
@@ -2678,7 +2720,7 @@ mod tests {
             Err(AccountError::UploadNotFound)
         ));
 
-        let old = store.create_draft(admin.id, "f2.csv", "old.csv", None).unwrap();
+        let old = store.create_draft(admin.id, "f2.csv", "old.csv", None, None).unwrap();
         assert!(store.expired_drafts(7).unwrap().is_empty());
         store
             .conn()

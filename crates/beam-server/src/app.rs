@@ -288,6 +288,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/datasets/{name}/versions", get(crate::versions::versions))
         .route("/datasets/{name}/versions/swap", post(crate::versions::swap))
         .route("/data/drafts/{id}/discard", post(review::discard))
+        .route("/data/drafts/{id}/lines", post(review::lines))
         .route(
             "/data",
             post(uploads::upload).layer(DefaultBodyLimit::max(upload_limit)),

@@ -9,6 +9,8 @@
    - **Parquet**
 3. Select **Upload and review**.
 4. Check the review page:
+   - **Which lines are rows** appears when the file has more in it than a
+     table. See [Files with a heading or totals](#files-with-a-heading-or-totals).
    - **Checks** points out rows that are completely empty, rows that repeat
      an earlier row exactly, and columns with no values. Tick what you want
      tidied. Empty rows are ticked for you; repeated rows are left to you,
@@ -40,7 +42,7 @@ the original is always there.
 
 ![The review page: checks for empty and repeated rows, the name, and a preview](../images/screens/review.png)
 
-The first row should hold the column names. Files are limited to 1,000
+Files are limited to 1,000
 columns, and to 50 MB by
 default; an administrator can change this with `max_upload_mb` in
 `beam.toml`.
@@ -49,6 +51,45 @@ Open Beam stores its own copy of the file. Changing the original afterwards
 does not change the dataset until you [update it](#update-it-with-a-new-file).
 
 ![The Add data page with a file chosen](../images/screens/add-data.png)
+
+## Files with a heading or totals
+
+A carrier's statement or a printed report often starts with a name and a period
+and ends with a total. Add it as it is. Open Beam looks for the row that holds
+the column names and leaves out the lines that are not rows:
+
+| Line | Left out when |
+| --- | --- |
+| Heading | it is above the column names, or is printed again above them on the next page |
+| Column names again | it repeats the column names |
+| Total | it starts with a word such as `Total`, `Subtotal` or `Grand total` and has empty cells beside it, or its figure is what the rows above add up to |
+| Note | it is below the rows, after an empty line or a total, and holds no amount |
+
+**Below the column names, a line with an amount is only left out if it is a
+total.** A fuel
+surcharge or a tax without an order number stays, so a check finds it.
+
+The review page lists every line it leaves out, with its row number as Excel
+shows it. If something is wrong, open **Not right?**, type the row that holds
+the column names and select **Read again**, or select **Keep every line**.
+Nothing is lost: after saving, the lines are still listed on the **Sharing** tab
+for whoever manages the dataset.
+
+**The file's own totals are checked.** When a total is not what its rows add up
+to, the page says which row, what it says and what the rows come to. A row may be
+missing from the file, or the bill may be added up wrongly.
+
+Good to know:
+
+- Totals are recognised in English. For a list in another language, a total is
+  found only when its figure fits the rows and nothing else is on its line.
+- If the total of the first group in a report is wrong, that line stays as a row,
+  because `Cebu Total` could also be a name.
+- Column names that are mostly numbers, such as years, are not looked for: type
+  their row yourself.
+- A line that only names a group, such as `Route: Cebu` above its shipments,
+  stays as a row.
+- Only the first sheet of a workbook is read.
 
 ## Update it with a new file
 
@@ -72,7 +113,8 @@ leaves most values as they were, and you can choose another. If none can, a
 row that was edited counts as one gone and one added, and the page says so.
 
 The new file needs the same column names, in any order, and the same kind of
-values in each. It is tidied the way you chose for the first one. A column
+values in each. Its heading and totals are found again, so they may be longer or
+shorter than last week's. It is tidied the way you chose for the first one. A column
 of text stays text, even when every new value looks like a number.
 
 The version before is kept. On the **Sharing** tab, **Compare the two** shows

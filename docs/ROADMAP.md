@@ -28,6 +28,8 @@ Milestones are ordered. Each one should leave the project usable on its own.
 - [x] Uploaded datasets are private to their owner until shared
 - [x] Review before saving: private drafts, checks for empty and repeated
       rows and empty columns, optional tidying applied on read
+- [x] Read statements and printed reports as they come: find the column names, leave
+      out headings and totals, and check the file's own total against its rows
 - [x] People directory and personal contacts
 - [x] Update a dataset with a new file: see what would change and why each
       total moves, approve it, go back if it was wrong

@@ -12,6 +12,9 @@
 
 use crate::app::AppState;
 use crate::auth::Signed;
+use crate::chart::{format_number, shorten};
+use crate::check::signed_number;
+use crate::lines::{Ask, LeftOut, Why};
 use crate::uploads::{base_name, format_of, unused_name};
 use crate::web::{check_csrf, layout, message_page, notice, page, redirect, require_signed_in};
 use axum::extract::{Form, Path, Query, State};
@@ -29,6 +32,13 @@ use std::sync::Arc;
 pub const PREVIEW_ROWS: usize = 20;
 /// Drafts nobody saves or discards are removed after this many days.
 pub const DRAFT_DAYS: u32 = 7;
+/// Lines left out that are listed, and how much of each is shown.
+const LINES_LISTED: usize = 50;
+const LINE_CHARS: usize = 160;
+
+/// Held while a draft's file on record becomes a dataset, or another file, so
+/// a draft read again in one tab is never saved from the file it had before.
+pub(crate) static DRAFT_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 type App = State<Arc<AppState>>;
 
@@ -164,6 +174,8 @@ pub async fn review(
         .get("name")
         .cloned()
         .unwrap_or_else(|| suggested_name(&state, &draft));
+    let left_out = LeftOut::kept(&draft.left_out);
+    let wrong_total = left_out.as_ref().is_some_and(|l| !l.misfits.is_empty());
     let problems = preview.empty_rows > 0 || preview.duplicate_rows > 0 || !preview.empty_columns.is_empty();
     let csrf = &signed.session.csrf;
 
@@ -176,10 +188,13 @@ pub async fn review(
         div.stats {
             div { strong { (preview.row_count) } span { "rows" } }
             div { strong { (preview.columns.len()) } span { "columns" } }
-            div class=(if problems { "warn" } else { "good" }) {
-                strong { (if problems { "Check" } else { "Ready" }) }
-                span { (if problems { "a few things to look at" } else { "no problems found" }) }
+            div class=(if problems || wrong_total { "warn" } else { "good" }) {
+                strong { (if problems || wrong_total { "Check" } else { "Ready" }) }
+                span { (if problems || wrong_total { "a few things to look at" } else { "no problems found" }) }
             }
+        }
+        @if format_of(&draft.file) == beam_engine::Format::Csv && draft.origin.is_none() {
+            (lines_panel(draft.id, left_out.as_ref(), csrf))
         }
         (crate::versions::offer(&state, &signed, draft.id, &preview))
         form.panel method="post" action={ "/data/drafts/" (draft.id) "/save" } {
@@ -285,6 +300,133 @@ pub async fn review(
     page(StatusCode::OK, layout("Review before saving", Some(&signed), body))
 }
 
+/// What the file's own totals say about its rows.
+pub(crate) fn totals_said(left_out: &LeftOut) -> maud::Markup {
+    html! {
+        @if !left_out.misfits.is_empty() {
+            div.finding {
+                p { strong { "A total in the file is not what its rows add up to." } " A row may be missing, or the total is wrong. Worth asking whoever sent it." }
+                ul {
+                    @for misfit in &left_out.misfits {
+                        li {
+                            "Row " (misfit.row) ", " (misfit.column) ": the file says " strong { (format_number(misfit.says)) }
+                            ", the rows add up to " strong { (format_number(misfit.adds_up_to)) }
+                            " (" (signed_number(misfit.says - misfit.adds_up_to)) ")."
+                        }
+                    }
+                }
+            }
+        } @else if left_out.fits > 0 {
+            p { @if left_out.fits == 1 { "The total in the file" } @else { "The " (left_out.fits) " totals in the file" } " and its rows agree." }
+        }
+    }
+}
+
+/// Every line left out, with the reason.
+pub(crate) fn left_out_lines(left_out: &LeftOut) -> maud::Markup {
+    html! {
+        div.tablewrap tabindex="0" role="region" aria-label="Lines left out" {
+            table {
+                thead { tr { th scope="col" { "Row" } th scope="col" { "What it says" } th scope="col" { "Why" } } }
+                tbody {
+                    @for line in left_out.lines.iter().take(LINES_LISTED) {
+                        @let said = left_out.cells(line).join(" · ");
+                        tr {
+                            td { (line.row) }
+                            @if said.is_empty() { td.null { "empty" } } @else { td { (shorten(&said, LINE_CHARS)) } }
+                            td { (match line.why {
+                                Why::Heading => "Heading",
+                                Why::Names => "Column names again",
+                                Why::Total => "Total",
+                                Why::Note => "Note",
+                            }) }
+                        }
+                    }
+                }
+            }
+        }
+        @if left_out.lines.len() > LINES_LISTED {
+            p.hint { "The first " (LINES_LISTED) " of " (format_number(left_out.lines.len() as f64)) " are shown." }
+        }
+    }
+}
+
+/// Which lines of the file are its rows, and another answer if this is wrong.
+fn lines_panel(draft: i64, left_out: Option<&LeftOut>, csrf: &str) -> maud::Markup {
+    let names = left_out.map_or(1, |l| l.names);
+    let form = html! {
+        form method="post" action={ "/data/drafts/" (draft) "/lines" } {
+            input type="hidden" name="csrf" value=(csrf);
+            label for="names" { "Row with the column names" }
+            input #names name="names" type="number" min="1" step="1" value=(names) required;
+            label.check { input type="checkbox" name="tidy" value="yes" checked; "Leave out totals and notes" }
+            div.actions {
+                button.quiet type="submit" { "Read again" }
+                @if left_out.is_some() { button.quiet type="submit" name="keep" value="all" formnovalidate { "Keep every line" } }
+            }
+        }
+    };
+    html! {
+        @match left_out {
+            Some(left_out) => section.panel {
+                h2 { "Which lines are rows" }
+                p {
+                    "The column names are in " strong { "row " (left_out.names) } ". "
+                    (plural(left_out.lines.len() as u64, "line that is not a row is", "lines that are not rows are"))
+                    " left out. Below the names, a line with an amount is only left out if it is a total."
+                }
+                (totals_said(left_out))
+                (left_out_lines(left_out))
+                details { summary { "Not right?" } (form) }
+            },
+            None => details.panel {
+                summary { "Are the column names not in the first row, or are there totals below?" }
+                (form)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct LinesForm {
+    csrf: String,
+    #[serde(default)]
+    names: String,
+    tidy: Option<String>,
+    keep: Option<String>,
+}
+
+/// Reads a draft's file again, with the column names where the person says.
+pub async fn lines(
+    State(state): App,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Form(form): Form<LinesForm>,
+) -> Response {
+    let signed = match require_signed_in(&state, &headers) {
+        Ok(signed) => signed,
+        Err(response) => return response,
+    };
+    if let Err(response) = check_csrf(&signed, &form.csrf) {
+        return response;
+    }
+    let draft = match owned_draft(&state, &signed, id) {
+        Ok(draft) => draft,
+        Err(response) => return response,
+    };
+    let ask = match (form.keep.is_some(), form.names.trim().parse()) {
+        (true, _) => Ask::AsItStands,
+        (false, Ok(row)) => Ask::Names {
+            row,
+            tidy: form.tidy.as_deref() == Some("yes"),
+        },
+        (false, Err(_)) => return redirect(&format!("/data/drafts/{id}?error=lines")),
+    };
+    let done = tokio::task::spawn_blocking(move || crate::uploads::reread(&state, &draft, ask)).await;
+    let failed = if matches!(done, Ok(Ok(()))) { "" } else { "?error=lines" };
+    redirect(&format!("/data/drafts/{id}{failed}"))
+}
+
 /// How many values a reading takes, an example, and what it leaves empty.
 fn reading_facts(s: &beam_engine::Suggestion) -> maud::Markup {
     html! {
@@ -321,6 +463,7 @@ pub async fn save(
     if let Err(response) = check_csrf(&signed, &form.csrf) {
         return response;
     }
+    let _file = DRAFT_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let draft = match owned_draft(&state, &signed, id) {
         Ok(draft) => draft,
         Err(response) => return response,
