@@ -25,7 +25,9 @@ is for your company or your contract to say.
 
 ## Check them
 
-1. [Add both files](07-add-share-and-export.md#add-a-file) as datasets.
+1. [Add both files](07-add-share-and-export.md#add-a-file) as datasets. A
+   statement with a heading and a total can be added
+   [as it is](07-add-share-and-export.md#files-with-a-heading-or-totals).
 2. In the menu, select **Check two lists** and choose them.
 3. Under **Match**, choose the column that names the item in each list, such as
    the order number, and the amounts that should be equal. Leave the amounts

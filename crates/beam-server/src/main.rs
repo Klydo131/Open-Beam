@@ -17,6 +17,7 @@ mod feed;
 mod fresh;
 mod jobs;
 mod learn;
+mod lines;
 mod mcp;
 mod model;
 mod model_edit;

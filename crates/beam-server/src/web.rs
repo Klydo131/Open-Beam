@@ -355,6 +355,10 @@ pub fn notice(query: &HashMap<String, String>) -> Markup {
         Some("profile") => Some(AccountError::InvalidProfile.to_string()),
         Some("confirm") => Some("Tick the box to confirm.".to_string()),
         Some("tokens") => Some(AccountError::TooManyTokens.to_string()),
+        Some("lines") => Some(
+            "The file could not be read that way, so nothing was changed. Is that the row with the column names?"
+                .to_string(),
+        ),
         Some("name-taken") => Some("That dataset name is already in use. Choose another.".to_string()),
         Some("view") => Some(format!(
             "That view was not saved. Give it a name of up to {} characters; if it has one, choose fewer columns.",

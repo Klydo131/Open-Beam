@@ -27,7 +27,8 @@ you already use, starting with Microsoft Excel and Power BI.
 - **Bring your own data, checked first.** Add CSV, Excel or Parquet files from
   the browser. Each file waits as a private draft while you review it: Open
   Beam points out empty rows and rows reported twice, you choose what to tidy,
-  and only then is it saved.
+  and only then is it saved. A carrier's statement can keep its heading and its
+  total: they are left out of the rows, and the total is checked against them.
 - **A simple web interface.** Browse, sort, filter and page through tables.
   **Basic** mode keeps it simple; **Advanced** adds column choice, more
   filters and ready-made Excel and Power BI connections. No scripts run in

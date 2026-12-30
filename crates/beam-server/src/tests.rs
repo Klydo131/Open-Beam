@@ -2310,6 +2310,176 @@ async fn choices_that_make_no_check_are_explained() {
     assert!(page.body.contains("<option value=\"charged\" selected>"));
 }
 
+const STATEMENT: &str =
+    "Mabilis Freight Inc.,,\nPeriod:,1-20 December,\n,,\norder,origin,charged\nA-1,Cebu,100\nA-2,Cebu,70\n\
+     ,,\nTOTAL,,170\nPlease settle within 30 days,,\n";
+
+/// The page of a draft just uploaded, and its address.
+async fn drafted(site: &Site, cookie: &str, csrf: &str, file_name: &str, bytes: &[u8]) -> (String, String) {
+    let reply = upload_draft(site, cookie, csrf, file_name, bytes).await;
+    let at = reply.location().to_string();
+    let page = get(site, &at, Some(cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "{at}");
+    (at, page.body)
+}
+
+#[tokio::test]
+async fn a_carriers_statement_is_checked_without_editing_it_first() {
+    let site = site(false, 50);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    upload(
+        &site,
+        &bob,
+        &csrf,
+        "agreed.csv",
+        b"order,price\nA-1,100\nA-2,50\n",
+        "agreed",
+    )
+    .await;
+
+    let (at, page) = drafted(&site, &bob, &csrf, "soa.csv", STATEMENT.as_bytes()).await;
+    assert!(
+        page.contains("The column names are in <strong>row 4</strong>"),
+        "{page}"
+    );
+    assert!(page.contains("5 lines that are not rows are left out"));
+    assert!(page.contains("TOTAL · 170") && page.contains("Please settle within 30 days"));
+    assert!(page.contains("The total in the file and its rows agree"));
+    submit(
+        &site,
+        &bob,
+        &csrf,
+        &format!("{at}/save"),
+        &[("name", "soa"), ("drop_empty", "yes")],
+    )
+    .await;
+
+    // The check sees two shipments, not a third called TOTAL.
+    let query = "first=agreed&second=soa&first_item=order&second_item=order&first_amount=price&second_amount=charged";
+    let page = get(&site, &format!("/check?{query}"), Some(&bob)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("TOTAL") && !page.body.contains("Please settle"));
+    let rows = check_rows(&site, &bob, query).await;
+    assert_eq!(rows.iter().filter(|r| r[0] == "A-2").count(), 1);
+    assert!(!rows.iter().any(|r| r[0] == "A-1" || r[0] == "TOTAL"), "{rows:?}");
+
+    // What was left out can still be read, by whoever manages the dataset.
+    let sharing = get(&site, "/datasets/soa/share", Some(&bob)).await.body;
+    assert!(sharing.contains("Lines left out of the file") && sharing.contains("Mabilis Freight Inc."));
+    // Next week's heading is a line longer; the names are found again, and
+    // going back to the week before brings its lines back too.
+    let next = STATEMENT
+        .replace("Period:", "Branch:,Silang,\nPeriod:")
+        .replace("A-2,Cebu,70", "A-2,Cebu,50")
+        .replace("170", "151");
+    let (at, seen) = propose(&site, &bob, &csrf, "soa", next.as_bytes()).await;
+    let page = get(&site, &at, Some(&bob)).await.body;
+    assert!(
+        page.contains("A total in the file is not what its rows add up to"),
+        "{page}"
+    );
+    assert!(page.contains("the file says <strong>151</strong>") && page.contains("add up to <strong>150</strong>"));
+    let done = submit(&site, &bob, &csrf, &at, &[("seen", &seen)]).await;
+    assert_eq!(done.location(), "/datasets/soa?ok=updated");
+    let sharing = get(&site, "/datasets/soa/share", Some(&bob)).await.body;
+    assert!(sharing.contains("Branch: · Silang"));
+    submit(&site, &bob, &csrf, "/datasets/soa/versions/swap", &[]).await;
+    let sharing = get(&site, "/datasets/soa/share", Some(&bob)).await.body;
+    assert!(sharing.contains("TOTAL · 170") && !sharing.contains("Branch: · Silang"));
+}
+
+#[tokio::test]
+async fn lines_left_out_can_be_put_back_and_the_names_pointed_at() {
+    let site = site(false, 50);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let (at, _) = drafted(&site, &bob, &csrf, "soa.csv", STATEMENT.as_bytes()).await;
+    let lines = format!("{at}/lines");
+    let files = upload_files(&site);
+    let stored = |site: &Site| {
+        let id = at.rsplit('/').next().unwrap().parse().unwrap();
+        let file = site.state.accounts.draft(id).unwrap().unwrap().file;
+        std::fs::read_to_string(site.state.engine.upload_dir().unwrap().join(file)).unwrap()
+    };
+    assert_eq!(stored(&site), "order,origin,charged\nA-1,Cebu,100\nA-2,Cebu,70\n,,\n");
+
+    submit(&site, &bob, &csrf, &lines, &[("names", "4"), ("keep", "all")]).await;
+    assert_eq!(stored(&site), STATEMENT, "the file byte for byte");
+    let page = get(&site, &at, Some(&bob)).await.body;
+    assert!(page.contains("Are the column names not in the first row"), "{page}");
+
+    submit(&site, &bob, &csrf, &lines, &[("names", "4")]).await;
+    assert!(stored(&site).starts_with("order,") && stored(&site).contains("TOTAL"));
+    submit(&site, &bob, &csrf, &lines, &[("names", "4"), ("tidy", "yes")]).await;
+    assert!(!stored(&site).contains("TOTAL"));
+
+    // Rows that are not there, or blank, change nothing.
+    for row in ["3", "0", "99", "", "-1", "1e3", "99999999999999999999"] {
+        let reply = submit(&site, &bob, &csrf, &lines, &[("names", row), ("tidy", "yes")]).await;
+        assert_eq!(reply.location(), format!("{at}?error=lines"), "{row}");
+    }
+    assert!(!stored(&site).contains("TOTAL"));
+    assert_eq!(upload_files(&site), files, "each reading replaces the one before");
+
+    // A draft is its owner's alone, and the form cannot be sent by others.
+    let (ada, ada_csrf) = sign_in(&site, "ada", ADMIN_PASSWORD).await;
+    let reply = submit(&site, &ada, &ada_csrf, &lines, &[("names", "1"), ("keep", "all")]).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let forged = [("csrf", ada_csrf.as_str()), ("names", "1"), ("keep", "all")];
+    let reply = post(&site, &lines, Some(&bob), &forged).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "another person's token");
+    assert!(!stored(&site).contains("TOTAL"));
+}
+
+#[tokio::test]
+async fn rows_of_a_workbook_are_numbered_as_the_sheet_numbers_them() {
+    let site = site(false, 50);
+    let (bob, csrf) = sign_in(&site, "bob", USER_PASSWORD).await;
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet();
+    // Two empty rows, a heading with markup in it, and the table from row 5.
+    sheet.write(2, 0, "<b>Goods received</b>").unwrap();
+    for (column, name) in ["order", "part", "received"].iter().enumerate() {
+        sheet.write(4, column as u16, *name).unwrap();
+    }
+    for row in 5..9u32 {
+        sheet.write(row, 0, format!("PO-{row}")).unwrap();
+        sheet.write(row, 1, "bolt").unwrap();
+        sheet.write(row, 2, row).unwrap();
+    }
+    sheet.write(9, 0, "Grand Total").unwrap();
+    sheet.write(9, 2, 27).unwrap();
+    let bytes = workbook.save_to_buffer().unwrap();
+    let (at, page) = drafted(&site, &bob, &csrf, "received.xlsx", &bytes).await;
+    assert!(
+        page.contains("The column names are in <strong>row 5</strong>"),
+        "{page}"
+    );
+    assert!(page.contains("&lt;b&gt;Goods received&lt;/b&gt;") && !page.contains("<b>Goods"));
+    assert!(
+        page.contains("Row 10, received: the file says <strong>27</strong>") && page.contains("<strong>26</strong>")
+    );
+    // Numbers stay numbers once the words are out of their column.
+    assert!(
+        page.contains("<strong>received</strong><span class=\"muted\">Whole number</span>"),
+        "{page}"
+    );
+    // Whole again, the sheet's own numbering still holds.
+    submit(&site, &bob, &csrf, &format!("{at}/lines"), &[("keep", "all")]).await;
+    submit(
+        &site,
+        &bob,
+        &csrf,
+        &format!("{at}/lines"),
+        &[("names", "5"), ("tidy", "yes")],
+    )
+    .await;
+    let page = get(&site, &at, Some(&bob)).await.body;
+    assert!(
+        page.contains("The column names are in <strong>row 5</strong>"),
+        "{page}"
+    );
+}
+
 const STOCK: &[u8] = b"item,units\nbolt,10\nnut,20\npin,30\n";
 const NEWER_STOCK: &[u8] = b"item,units\nnut,25\npin,30\n<b>cap</b>,5\n";
 
@@ -3935,7 +4105,7 @@ async fn tidying_survives_a_restart() {
         let bob = store.create_first_admin("bob", USER_PASSWORD).unwrap();
         let _engine = Engine::open_with_uploads(&[], Some(&uploads)).unwrap();
         std::fs::write(uploads.join("0b.csv"), REPORTS).unwrap();
-        let draft = store.create_draft(bob.id, "0b.csv", "r.csv", None).unwrap();
+        let draft = store.create_draft(bob.id, "0b.csv", "r.csv", None, None).unwrap();
         let cleaning = beam_accounts::Cleaning {
             drop_empty_rows: true,
             drop_duplicate_rows: true,

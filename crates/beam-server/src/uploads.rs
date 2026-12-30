@@ -10,12 +10,13 @@
 use crate::app::AppState;
 use crate::auth::Signed;
 use crate::catalog::{self, Entry};
+use crate::lines;
 use crate::table::{self, Tab};
 use crate::web::{check_csrf, layout, message_page, notice, page, redirect, require_signed_in};
 use axum::extract::{Form, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use beam_accounts::{Account, AccountError, Upload};
+use beam_accounts::{Account, AccountError, Draft, Upload};
 use beam_engine::Format;
 use maud::html;
 use serde::Deserialize;
@@ -117,7 +118,8 @@ fn cell_text(cell: &calamine::DataRef<'_>) -> Option<String> {
 /// Cells are read one at a time, and the sheet's extent is known, and
 /// bounded, before anything is built; at most one row is held at a time.
 /// The result may be at most `max_bytes`, the same limit a CSV upload has.
-fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+/// Also returns the row of the sheet that the CSV starts at.
+fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<(Vec<u8>, u64), &'static str> {
     use calamine::{Reader, Xlsx};
     let unreadable = "That workbook could not be read. Check it opens in Excel.";
     let too_large = "That workbook is too large to add.";
@@ -232,7 +234,7 @@ fn excel_to_csv(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, &'static str>
         fields[(col - left) as usize] = text;
     }
     write_row(&mut fields, &mut out)?;
-    Ok(out)
+    Ok((out, u64::from(top) + 1))
 }
 
 /// A dataset name derived from what the person typed or the file's name:
@@ -288,7 +290,7 @@ fn upload_page(signed: &Signed, state: &AppState, update: &str, error: Option<&s
                 @if !update.is_empty() { input type="hidden" name="for" value=(update); }
                 label for="file" { (if update.is_empty() { "File" } else { "New file" }) }
                 input #file name="file" type="file" required accept=".csv,.tsv,.txt,.xlsx,.parquet";
-                p.hint { "CSV, Excel (.xlsx, first sheet) or Parquet, up to " (limit_mb) " MB. The first row should hold the column names." }
+                p.hint { "CSV, Excel (.xlsx, first sheet) or Parquet, up to " (limit_mb) " MB. A heading above the column names and totals below the rows are fine: you see what is left out before you save." }
                 button type="submit" { (if update.is_empty() { "Upload and review" } else { "Upload and compare" }) }
             }
         }
@@ -424,6 +426,8 @@ pub fn format_of(file: &str) -> Format {
 /// Stores an upload as a draft, after checking the engine can read it as a
 /// table. Returns the draft's id. Leaves nothing behind if any step fails.
 /// `origin` says how the server made it from other datasets, if it did.
+/// In a file someone added, lines that are not rows are left out and kept
+/// with the draft; see [`crate::lines`].
 pub fn store_draft(
     state: &AppState,
     owner: i64,
@@ -432,25 +436,80 @@ pub fn store_draft(
     bytes: &[u8],
     origin: Option<&str>,
 ) -> Result<i64, &'static str> {
+    let (contents, extension, start) = match kind {
+        Kind::Excel => {
+            let (csv, start) = excel_to_csv(bytes, state.max_upload_bytes)?;
+            (std::borrow::Cow::Owned(csv), "csv", start)
+        }
+        Kind::Csv => (std::borrow::Cow::Borrowed(bytes), "csv", 1),
+        Kind::Parquet => (std::borrow::Cow::Borrowed(bytes), "parquet", 1),
+    };
+    let rows = (extension == "csv" && origin.is_none())
+        .then(|| lines::read(&contents, start, lines::Ask::Find).ok())
+        .flatten()
+        // Should what is left not read as a table, the whole file may.
+        .and_then(|(rows, left_out)| Some((store_file(state, &rows, extension).ok()?, left_out.to_text())));
+    let (file, left_out) = match rows {
+        Some(read) => read,
+        None => (store_file(state, &contents, extension)?, None),
+    };
+    match state
+        .accounts
+        .create_draft(owner, &file, original_name, origin, left_out.as_deref())
+    {
+        Ok(draft) => Ok(draft.id),
+        Err(e) => {
+            eprintln!("draft {file} not recorded: {e}");
+            remove_file(state, &file);
+            Err("Could not add that file. Please try again.")
+        }
+    }
+}
+
+/// Reads a draft's file again the way `ask` says, from the whole file as it
+/// was added.
+pub fn reread(state: &AppState, draft: &Draft, ask: lines::Ask) -> Result<(), &'static str> {
+    let failed = "That did not work. Please try again.";
+    if format_of(&draft.file) != Format::Csv || draft.origin.is_some() {
+        return Err(failed);
+    }
+    let dir = state.engine.upload_dir().ok_or(failed)?;
+    let mut contents = std::fs::read(dir.join(&draft.file)).map_err(|_| failed)?;
+    let before = draft.left_out.as_deref().and_then(lines::LeftOut::from_text);
+    let start = before.as_ref().map_or(1, |left_out| left_out.start);
+    if let Some(left_out) = &before {
+        contents = lines::restore(&contents, left_out).ok_or(failed)?;
+    }
+    let (rows, left_out) = lines::read(&contents, start, ask).map_err(|_| failed)?;
+    let file = store_file(state, &rows, "csv")?;
+    let _file = crate::review::DRAFT_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if state
+        .accounts
+        .reread_draft(draft.id, &draft.file, &file, left_out.to_text().as_deref())
+        .is_err()
+    {
+        remove_file(state, &file);
+        return Err(failed);
+    }
+    state.forget_preview(&draft.file);
+    remove_file(state, &draft.file);
+    Ok(())
+}
+
+/// Writes a file under a name of the server's choosing, if the engine can
+/// read it as a table. Returns that name.
+fn store_file(state: &AppState, contents: &[u8], extension: &str) -> Result<String, &'static str> {
     let dir = state
         .engine
         .upload_dir()
         .ok_or("Adding data is turned off on this server.")?;
-    let (contents, extension) = match kind {
-        Kind::Excel => (
-            std::borrow::Cow::Owned(excel_to_csv(bytes, state.max_upload_bytes)?),
-            "csv",
-        ),
-        Kind::Csv => (std::borrow::Cow::Borrowed(bytes), "csv"),
-        Kind::Parquet => (std::borrow::Cow::Borrowed(bytes), "parquet"),
-    };
     let file = random_file_name(extension)?;
     let path = dir.join(&file);
     let stored = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
-        .and_then(|mut handle| handle.write_all(&contents));
+        .and_then(|mut handle| handle.write_all(contents));
     if stored.is_err() {
         let _ = std::fs::remove_file(&path);
         return Err("Could not store that file. Please try again.");
@@ -488,14 +547,7 @@ pub fn store_draft(
             });
         }
     }
-    match state.accounts.create_draft(owner, &file, original_name, origin) {
-        Ok(draft) => Ok(draft.id),
-        Err(e) => {
-            eprintln!("draft {file} not recorded: {e}");
-            let _ = std::fs::remove_file(&path);
-            Err("Could not add that file. Please try again.")
-        }
-    }
+    Ok(file)
 }
 
 /// Adds a file the server made itself as `owner`'s dataset, with no review.
@@ -615,6 +667,13 @@ pub async fn sharing(
         (table::dataset_tabs(set, Tab::Share, &[], true))
         (notice(&query))
         (crate::versions::panel(upload, csrf))
+        @if let Some(left_out) = lines::LeftOut::kept(&state.accounts.left_out(upload.id).unwrap_or_default()) {
+            section.panel.narrow {
+                h2 { "Lines left out of the file" }
+                (crate::review::totals_said(&left_out))
+                (crate::review::left_out_lines(&left_out))
+            }
+        }
         section.panel.narrow {
             h2 { "Who can see this dataset" }
             ul.people {
@@ -962,7 +1021,7 @@ mod tests {
     }
 
     fn excel_to_csv_for_test(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
-        excel_to_csv(bytes, crate::app::DEFAULT_MAX_UPLOAD_MB * 1024 * 1024)
+        excel_to_csv(bytes, crate::app::DEFAULT_MAX_UPLOAD_MB * 1024 * 1024).map(|(csv, _)| csv)
     }
 
     fn workbook(cells: &[(u32, u16, &str)]) -> Vec<u8> {
